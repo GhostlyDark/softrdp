@@ -2,8 +2,10 @@
 
 #include "rdp_commands.h"
 #include "combiner.h"
+#include "pipeline.h"
 #include "rdp_memory.h"
 #include "rdp_state.h"
+#include "sr_threads.h"
 #include "tmem.h"
 #include "vi.h"
 
@@ -19,6 +21,16 @@ struct sr_context {
     vi_scanout_plan vi_plan;
     bool vi_plan_prepared;
     sr_debug_stats debug;
+
+    /* Command batch buffer (flushed at SYNC_FULL / sr_flush) */
+    uint32_t *cmd_buffer;
+    uint32_t cmd_buffer_words;
+    uint32_t cmd_buffer_capacity;
+
+#if SOFTRDP_PROTO_THREADS
+    rdp_state rdp_worker1;
+    tmem_state tmem_worker1;
+#endif
 
     /* Stateful command reader */
     uint32_t cmd_words[SR_MAX_COMMAND_WORDS];
@@ -162,6 +174,115 @@ static void finish_rdp_list(sr_context *ctx)
     write_reg(ctx->host.dp_regs, SR_DP_CURRENT, end);
 }
 
+typedef struct replay_job {
+    sr_context *ctx;
+    const uint32_t *words;
+    uint32_t word_count;
+    rdp_state *rdp[SR_THREADS_MAX];
+    tmem_state *tmem[SR_THREADS_MAX];
+    sr_result result[SR_THREADS_MAX];
+} replay_job;
+
+static void replay_run(void *user, uint32_t worker_id, uint32_t worker_count)
+{
+    replay_job *j = (replay_job *)user;
+    sr_context *ctx = j->ctx;
+    rdp_state *rdp = j->rdp[worker_id];
+    tmem_state *tmem = j->tmem[worker_id];
+    rdp->worker_offset = worker_id;
+    rdp->worker_stride = worker_count;
+
+    uint32_t word = 0u;
+    const uint32_t end_word = j->word_count;
+    sr_result result = SR_OK;
+
+    while (word < end_word) {
+        const uint32_t first_word = j->words[word];
+        const uint8_t cid = (uint8_t)((first_word >> 24) & 0x3fu);
+        const uint32_t wc = rdp_command_word_count((rdp_command_id)cid);
+        if (wc == 0u || wc > SR_MAX_COMMAND_WORDS || word + wc > end_word) {
+            break;
+        }
+
+        rdp_command cmd;
+        cmd.id = (rdp_command_id)cid;
+        cmd.word_count = (uint8_t)wc;
+        for (uint32_t w = 0u; w < wc; w++)
+            cmd.words[w] = j->words[word + w];
+        word += wc;
+
+        sr_result r;
+        if (worker_id == 0u) {
+            /* Lead worker owns the canonical state and debug side effects,
+             * matching the single-threaded path exactly. */
+            ctx->debug.last_command_id = (uint32_t)cid;
+            r = execute_rdp_command(ctx, &cmd);
+            ctx->debug.last_result = r;
+        } else {
+            r = rdp_decode_command(&cmd);
+            if (r == SR_OK)
+                r = rdp_execute_command(&ctx->memory, tmem, rdp, &cmd);
+        }
+        if (r != SR_OK)
+            result = r;
+    }
+    j->result[worker_id] = result;
+}
+
+static bool cmdbuf_append(sr_context *ctx, const uint32_t *words, uint32_t count)
+{
+    if (ctx->cmd_buffer_words + count > ctx->cmd_buffer_capacity) {
+        uint32_t cap = ctx->cmd_buffer_capacity ? ctx->cmd_buffer_capacity : 4096u;
+        while (cap < ctx->cmd_buffer_words + count) cap *= 2u;
+        uint32_t *grown = realloc(ctx->cmd_buffer, cap * sizeof(uint32_t));
+        if (!grown) return false;
+        ctx->cmd_buffer = grown;
+        ctx->cmd_buffer_capacity = cap;
+    }
+    for (uint32_t w = 0u; w < count; w++)
+        ctx->cmd_buffer[ctx->cmd_buffer_words + w] = words[w];
+    ctx->cmd_buffer_words += count;
+    return true;
+}
+
+/* Render the accumulated batch: replay it across the worker pool, then reset.
+ * Worker 0 renders on the canonical state; secondaries render on re-synced
+ * copies. All workers execute every command so their state stays consistent. */
+static void cmdbuf_flush(sr_context *ctx)
+{
+    if (ctx->cmd_buffer_words == 0u) return;
+
+    replay_job job;
+    job.ctx = ctx;
+    job.words = ctx->cmd_buffer;
+    job.word_count = ctx->cmd_buffer_words;
+    job.rdp[0] = &ctx->rdp;
+    job.tmem[0] = &ctx->tmem;
+    job.result[0] = SR_OK;
+
+#if SOFTRDP_PROTO_THREADS
+    sr_threads_init(2u);
+    const uint32_t workers = sr_threads_count();
+    if (workers > 1u) {
+        for (uint32_t i = 1u; i < workers; i++) job.result[i] = SR_OK;
+        ctx->rdp_worker1 = ctx->rdp;
+        ctx->tmem_worker1 = ctx->tmem;
+        job.rdp[1] = &ctx->rdp_worker1;
+        job.tmem[1] = &ctx->tmem_worker1;
+        sr_threads_run(replay_run, &job);
+        ctx->rdp.worker_offset = 0u;
+        ctx->rdp.worker_stride = 1u;
+        for (uint32_t i = 0u; i < workers; i++)
+            if (job.result[i] != SR_OK) ctx->debug.last_result = job.result[i];
+        ctx->cmd_buffer_words = 0u;
+        return;
+    }
+#endif
+    replay_run(&job, 0u, 1u);
+    if (job.result[0] != SR_OK) ctx->debug.last_result = job.result[0];
+    ctx->cmd_buffer_words = 0u;
+}
+
 static void rdp_state_init(rdp_state *state)
 {
     memset(state, 0, sizeof(*state));
@@ -176,6 +297,8 @@ static void rdp_state_init(rdp_state *state)
 
     state->scissor_x1 = 640u << 2;
     state->scissor_y1 = 480u << 2;
+    state->worker_offset = 0u;
+    state->worker_stride = 1u;
     state->other_modes.cycle_type = RDP_CYCLE_1;
     rdp_combiner_make_passthrough(&state->combiner,
                                   RDP_COMBINER_TEXEL0_RGB,
@@ -254,12 +377,20 @@ sr_context *sr_create(const sr_host_interface *host)
     rdp_state_init(&ctx->rdp);
     tmem_init(&ctx->tmem);
     vi_init(&ctx->vi);
+    pipeline_compile_cache_reset();
     return ctx;
+}
+
+void sr_flush(sr_context *ctx)
+{
+    if (!ctx) return;
+    cmdbuf_flush(ctx);
 }
 
 void sr_destroy(sr_context *ctx)
 {
     if (!ctx) return;
+    free(ctx->cmd_buffer);
     free(ctx);
 }
 
@@ -297,43 +428,10 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
     if (end <= current) {
         return SR_OK;
     }
-    if (ctx->cmd_words_loaded == 0u) {
-        uint32_t first_word;
-        if (read_command_word(ctx, xbus_dma, current >> 2, &first_word)) {
-            const uint8_t command_id = (uint8_t)((first_word >> 24) & 0x3fu);
-            const uint32_t word_count = rdp_command_word_count((rdp_command_id)command_id);
-            if (word_count != 0u && word_count <= SR_MAX_COMMAND_WORDS &&
-                end - current == word_count * 4u) {
-                rdp_command cmd;
-                cmd.id = (rdp_command_id)command_id;
-                cmd.word_count = (uint8_t)word_count;
-                cmd.words[0] = first_word;
-                for (uint32_t word = 1; word < word_count; word++) {
-                    if (!read_command_word(ctx, xbus_dma, (current >> 2) + word,
-                                           &cmd.words[word])) {
-                        ctx->debug.last_result = SR_ERROR_BAD_COMMAND;
-                        finish_rdp_list(ctx);
-                        return SR_ERROR_BAD_COMMAND;
-                    }
-                }
-                ctx->debug.last_command_address = current;
-                ctx->debug.last_command_id = command_id;
-                const sr_result result = execute_rdp_command(ctx, &cmd);
-                ctx->debug.last_result = result;
-                if (result == SR_OK && cmd.id == RDP_CMD_SYNC_FULL) {
-                    /* Match the RDP: signal SyncFull before acknowledging the list. */
-                    raise_dp_interrupt(ctx);
-                }
-                finish_rdp_list(ctx);
-                /* A complete, known command owns no command-stream state.
-                 * A local emulation limitation must not turn it into a DP
-                 * protocol failure. There cannot be a following SyncFull in
-                 * this single-command case, so acknowledge it as consumed. */
-                return SR_OK;
-            }
-        }
-    }
 
+    /* Accumulate complete commands into the batch buffer; the stateful reader
+     * carries a command split across list boundaries. Rendering is deferred to
+     * cmdbuf_flush, triggered by SYNC_FULL (or an explicit sr_flush). */
     while (current < end) {
         if (ctx->cmd_words_loaded == 0) {
             uint32_t first_word = 0;
@@ -355,16 +453,14 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
             ctx->cmd_words[0] = first_word;
             ctx->cmd_words_loaded = 1;
             ctx->cmd_current_address = current;
-
             ctx->debug.last_command_address = ctx->cmd_current_address;
             ctx->debug.last_command_id = (uint32_t)ctx->cmd_id;
-
             current += 4u;
         }
 
         while (ctx->cmd_words_loaded < ctx->cmd_word_count) {
             if (current >= end) {
-                /* Command is truncated in this list. Stop and wait for the next list. */
+                /* Command is truncated in this list. Wait for the next list. */
                 finish_rdp_list(ctx);
                 return SR_OK;
             }
@@ -380,31 +476,26 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
             current += 4u;
         }
 
-        /* We have a complete command! Execute it. */
-        rdp_command cmd;
-        cmd.id = (rdp_command_id)ctx->cmd_id;
-        cmd.word_count = (uint8_t)ctx->cmd_word_count;
-        memcpy(cmd.words, ctx->cmd_words, ctx->cmd_word_count * sizeof(uint32_t));
-
-        /* Reset stateful reader for next command */
+        const rdp_command_id id = (rdp_command_id)ctx->cmd_id;
+        if (!cmdbuf_append(ctx, ctx->cmd_words, ctx->cmd_word_count)) {
+            /* Out of memory: render what we have to bound the buffer, then
+             * retry the append. */
+            cmdbuf_flush(ctx);
+            if (!cmdbuf_append(ctx, ctx->cmd_words, ctx->cmd_word_count)) {
+                ctx->cmd_words_loaded = 0;
+                ctx->debug.last_result = SR_ERROR_INVALID_ARGUMENT;
+                finish_rdp_list(ctx);
+                return SR_ERROR_INVALID_ARGUMENT;
+            }
+        }
         ctx->cmd_words_loaded = 0;
 
-        sr_result result = execute_rdp_command(ctx, &cmd);
-
-        if (result != SR_OK) {
-            /* The command was structurally valid and has been consumed. Keep
-             * its result for diagnostics, but continue to synchronization
-             * commands. Stopping here can suppress SyncFull and deadlock the
-             * emulated CPU. This branch is per command, never per fragment. */
-            ctx->debug.last_result = result;
-            continue;
-        }
-
-        if (cmd.id == RDP_CMD_SYNC_FULL) {
-            /* The interrupt belongs to this command, not to list completion. */
+        if (id == RDP_CMD_SYNC_FULL) {
+            /* SYNC_FULL is the LOW-profile flush point: render the batch, then
+             * raise the interrupt so the CPU sees completed rendering. */
+            cmdbuf_flush(ctx);
             raise_dp_interrupt(ctx);
         }
-
     }
 
     finish_rdp_list(ctx);

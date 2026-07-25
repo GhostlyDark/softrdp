@@ -345,7 +345,6 @@ sr_result raster_submit_triangle(sr_memory *memory,
         return SR_ERROR_INVALID_ARGUMENT;
     }
     const raster_decoded_triangle decoded = cmd->decoded.triangle;
-    sr_result result = SR_OK;
 
     const bool fill_triangle = cmd->id == RDP_CMD_FILL_TRIANGLE;
     const int yh = fill_triangle
@@ -359,12 +358,15 @@ sr_result raster_submit_triangle(sr_memory *memory,
         return SR_OK;
     }
 
-    rdp_primitive_state primitive;
-    pipeline_compile_triangle(&primitive,
-                              state,
-                              tmem,
-                              &decoded,
-                              fill_triangle);
+    const rdp_primitive_state *primitive =
+        pipeline_compile_triangle_cached(state, tmem, &decoded, fill_triangle);
+
+    /* Scanline-parallel worker assignment: this call renders only the
+     * scanlines owned by its worker. Default stride 1 / offset 0 renders every
+     * scanline (single-threaded). The edge cursor is walked for every scanline
+     * regardless, so each worker independently reconstructs edge state. */
+    const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
+    const uint32_t offset = state->worker_offset;
 
     raster_edge_cursor edge_cursor;
     if (!fill_triangle)
@@ -380,11 +382,18 @@ sr_result raster_submit_triangle(sr_memory *memory,
         if (!has_span) {
             continue;
         }
+        /* Ownership must key on the ABSOLUTE scanline, not one relative to this
+         * primitive's start. A relative key flips parity with each primitive's
+         * yh, so two workers can write the same screen line concurrently - there
+         * is no barrier between commands. */
+        if (((uint32_t)y % stride) != offset) {
+            continue;
+        }
 
         rdp_span_work work;
-        pipeline_setup_triangle_span(&primitive, span.x0, span.x1, y, &work);
+        pipeline_setup_triangle_span(primitive, span.x0, span.x1, y, &work);
         work.coverage = span.coverage;
-        result = pipeline_render_span(memory, &primitive, &work);
+        const sr_result result = pipeline_render_span(memory, primitive, &work);
         if (result != SR_OK) {
             return result;
         }
@@ -437,7 +446,15 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
     rdp_primitive_state primitive;
     pipeline_compile_rectangle(&primitive, state, tmem, tile_index);
 
+    /* Render only this worker's scanlines; otherwise every worker would render
+     * the whole rectangle and blended rectangles would be composited twice. */
+    const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
+    const uint32_t offset = state->worker_offset;
+
     for (uint32_t y = rect.y0; y <= rect.y1; y++) {
+        if ((y % stride) != offset) {
+            continue;
+        }
         const int32_t dx = (int32_t)(rect.x0 - base_x);
         const int32_t dy = (int32_t)(y - base_y);
         const int32_t s_fixed = s0 + dx * dsdx + dy * dsdy;
@@ -495,7 +512,12 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
         state->other_modes.cycle_type != RDP_CYCLE_COPY) {
         rdp_primitive_state primitive;
         pipeline_compile_color_rectangle(&primitive, state, tmem);
+        const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
+        const uint32_t offset = state->worker_offset;
         for (uint32_t y = rect.y0; y <= rect.y1; y++) {
+            if ((y % stride) != offset) {
+                continue;
+            }
             rdp_span_work work;
             pipeline_setup_rectangle_span((int)rect.x0, (int)rect.x1, (int)y,
                                           0, 0, 0, 0, &work);
@@ -512,7 +534,9 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
                                  rect.x0,
                                  rect.y0,
                                  rect.x1,
-                                 rect.y1);
+                                 rect.y1,
+                                 state->worker_offset,
+                                 state->worker_stride);
 }
 
 sr_result raster_submit_rectangle(sr_memory *memory,

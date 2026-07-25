@@ -328,6 +328,70 @@ void pipeline_compile_triangle(rdp_primitive_state *primitive,
                                 triangle->has_shade, triangle->has_depth);
 }
 
+static _Thread_local rdp_primitive_state cache_primitive;
+static _Thread_local uint32_t cache_tile;
+static _Thread_local uint8_t cache_max_level;
+static _Thread_local bool cache_has_texture;
+static _Thread_local bool cache_has_shade;
+static _Thread_local bool cache_has_depth;
+static _Thread_local bool cache_fill_mode;
+static _Thread_local bool cache_valid;
+static _Thread_local bool cache_dirty;
+static volatile uint32_t cache_generation = 1u;
+static _Thread_local uint32_t cache_seen_generation;
+
+void pipeline_compile_cache_invalidate(void)
+{
+    cache_dirty = true;
+}
+
+void pipeline_compile_cache_reset(void)
+{
+    cache_generation++;
+    cache_dirty = true;
+}
+
+const rdp_primitive_state *pipeline_compile_triangle_cached(
+    const rdp_state *registers,
+    const tmem_state *tmem,
+    const raster_decoded_triangle *triangle,
+    bool fill_mode)
+{
+    if (cache_seen_generation != cache_generation) {
+        cache_seen_generation = cache_generation;
+        cache_valid = false;
+    }
+
+    const bool hit = cache_valid && !cache_dirty &&
+        cache_tile == triangle->position.tile &&
+        cache_max_level == triangle->position.max_level &&
+        cache_has_texture == triangle->has_texture &&
+        cache_has_shade == triangle->has_shade &&
+        cache_has_depth == triangle->has_depth &&
+        cache_fill_mode == fill_mode;
+
+    if (!hit) {
+        pipeline_compile_triangle(&cache_primitive, registers, tmem, triangle, fill_mode);
+        cache_valid = true;
+        cache_dirty = false;
+        cache_tile = triangle->position.tile;
+        cache_max_level = triangle->position.max_level;
+        cache_has_texture = triangle->has_texture;
+        cache_has_shade = triangle->has_shade;
+        cache_has_depth = triangle->has_depth;
+        cache_fill_mode = fill_mode;
+        return &cache_primitive;
+    }
+
+    /* Material is still valid; refresh only the per-draw fields. */
+    cache_primitive.triangle = *triangle;
+    cache_primitive.lod_max_level = triangle->position.max_level;
+    cache_primitive.color.primitive_counter = registers->primitive_counter;
+    cache_primitive.fragment.depth.pixel_delta =
+        compile_depth_delta(&cache_primitive.fragment.depth, triangle);
+    return &cache_primitive;
+}
+
 void pipeline_compile_rectangle(rdp_primitive_state *primitive,
                                 const rdp_state *registers,
                                 const tmem_state *tmem,

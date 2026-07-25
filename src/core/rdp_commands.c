@@ -11,6 +11,7 @@
 #include "tmem.h"
 #include "combiner.h"
 #include "blender.h"
+#include "pipeline.h"
 
 static rdp_color color_from_word(uint32_t word)
 {
@@ -270,6 +271,11 @@ sr_result rdp_execute_command(sr_memory *memory,
                               rdp_state *state,
                               const rdp_command *cmd)
 {
+    /* Any command other than a triangle draw (0x08-0x0f) may change state the
+     * compiled primitive depends on, so drop the per-worker compile cache.
+     * Triangle draws refresh it themselves. */
+    if (cmd->id < RDP_CMD_FILL_TRIANGLE || cmd->id > RDP_CMD_SHADE_TEXTURE_ZBUFFER_TRIANGLE)
+        pipeline_compile_cache_invalidate();
 
     switch (cmd->id) {
     case RDP_CMD_NO_OP:

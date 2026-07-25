@@ -11,12 +11,14 @@ static void fill_repeated_words(uint8_t *rdram, uint32_t address,
 }
 
 static bool fill_rect_8(sr_memory *memory, const rdp_framebuffer_state *state,
-                        uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+                        uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                        uint32_t offset, uint32_t stride)
 {
     const uint32_t width = state->color_image.width;
     const uint32_t count = x1 - x0 + 1u;
     const uint32_t stored_word = state->fill_color;
     for (uint32_t y = y0; y <= y1; y++) {
+        if ((y % stride) != offset) continue;
         uint32_t address = state->color_image.address + y * width + x0;
         uint32_t remaining = count;
         while (remaining && (address & 3u)) {
@@ -42,11 +44,13 @@ static bool fill_rect_8(sr_memory *memory, const rdp_framebuffer_state *state,
 }
 
 static bool fill_rect_16(sr_memory *memory, const rdp_framebuffer_state *state,
-                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                         uint32_t offset, uint32_t stride)
 {
     const uint32_t width = state->color_image.width;
     const uint32_t count = x1 - x0 + 1u;
     for (uint32_t y = y0; y <= y1; y++) {
+        if ((y % stride) != offset) continue;
         uint32_t pixel = y * width + x0;
         uint32_t address = state->color_image.address + pixel * 2u;
         uint32_t remaining = count;
@@ -76,12 +80,14 @@ static bool fill_rect_16(sr_memory *memory, const rdp_framebuffer_state *state,
 }
 
 static bool fill_rect_32(sr_memory *memory, const rdp_framebuffer_state *state,
-                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                         uint32_t offset, uint32_t stride)
 {
     const uint32_t width = state->color_image.width;
     const uint32_t count = x1 - x0 + 1u;
     const uint32_t stored_word = state->fill_color;
     for (uint32_t y = y0; y <= y1; y++) {
+        if ((y % stride) != offset) continue;
         const uint32_t address = state->color_image.address +
                                  (y * width + x0) * 4u;
         if (address & 3u) {
@@ -96,10 +102,15 @@ static bool fill_rect_32(sr_memory *memory, const rdp_framebuffer_state *state,
 }
 
 sr_result framebuffer_fill_rect(sr_memory *memory, const rdp_framebuffer_state *state,
-                                uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+                                uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                uint32_t worker_offset, uint32_t worker_stride)
 {
     if (!memory || !state || !memory->rdram || state->color_image.width == 0)
         return SR_ERROR_INVALID_ARGUMENT;
+    /* Scanline ownership keys on the absolute line, matching every other render
+     * path, so workers fill disjoint lines instead of each filling the whole
+     * rectangle. */
+    if (worker_stride == 0u) worker_stride = 1u;
     if (x1 < x0 || y1 < y0 || x0 >= state->color_image.width) return SR_OK;
     if (x1 >= state->color_image.width) x1 = state->color_image.width - 1u;
 
@@ -115,9 +126,15 @@ sr_result framebuffer_fill_rect(sr_memory *memory, const rdp_framebuffer_state *
         return SR_OK;
 
     switch (state->color_image.size) {
-    case RDP_SIZE_8BPP: fill_rect_8(memory, state, x0, y0, x1, y1); break;
-    case RDP_SIZE_16BPP: fill_rect_16(memory, state, x0, y0, x1, y1); break;
-    case RDP_SIZE_32BPP: fill_rect_32(memory, state, x0, y0, x1, y1); break;
+    case RDP_SIZE_8BPP:
+        fill_rect_8(memory, state, x0, y0, x1, y1, worker_offset, worker_stride);
+        break;
+    case RDP_SIZE_16BPP:
+        fill_rect_16(memory, state, x0, y0, x1, y1, worker_offset, worker_stride);
+        break;
+    case RDP_SIZE_32BPP:
+        fill_rect_32(memory, state, x0, y0, x1, y1, worker_offset, worker_stride);
+        break;
     default: return SR_ERROR_UNSUPPORTED;
     }
     return SR_OK;

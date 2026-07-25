@@ -67,12 +67,16 @@ static inline sr_result framebuffer_write_color_address(sr_memory *memory,
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Fills only the scanlines owned by this worker (absolute line y where
+ * y % worker_stride == worker_offset). Pass offset 0 / stride 1 to fill all. */
 sr_result framebuffer_fill_rect(sr_memory *memory,
                                 const rdp_framebuffer_state *state,
                                 uint32_t x0,
                                 uint32_t y0,
                                 uint32_t x1,
-                                uint32_t y1);
+                                uint32_t y1,
+                                uint32_t worker_offset,
+                                uint32_t worker_stride);
 
 static inline bool write_fill_pixel_16(sr_memory *memory, const rdp_framebuffer_state *state, uint32_t x, uint32_t y)
 {

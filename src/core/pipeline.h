@@ -133,6 +133,23 @@ void pipeline_compile_triangle(rdp_primitive_state *primitive,
                                const raster_decoded_triangle *triangle,
                                bool fill_mode);
 
+/* Cached variant: returns a pointer to thread-local storage valid until the
+ * next call on this thread. Reuses the compiled material across triangles that
+ * share state, refreshing only per-draw fields. Call
+ * pipeline_compile_cache_invalidate() whenever compile-relevant state changes
+ * (any non-triangle command). */
+const rdp_primitive_state *pipeline_compile_triangle_cached(
+    const rdp_state *registers,
+    const tmem_state *tmem,
+    const raster_decoded_triangle *triangle,
+    bool fill_mode);
+
+void pipeline_compile_cache_invalidate(void);
+
+/* Invalidate every thread's compile cache. Call when a renderer context is
+ * created so stale material from a previous context is never reused. */
+void pipeline_compile_cache_reset(void);
+
 void pipeline_setup_triangle_span(const rdp_primitive_state *primitive,
                                   int x_begin,
                                   int x_end,

@@ -57,6 +57,11 @@ void sr_destroy(sr_context *ctx);
 
 void sr_set_host(sr_context *ctx, const sr_host_interface *host);
 sr_result sr_process_rdp_list(sr_context *ctx);
+
+/* Render any commands buffered since the last flush. SYNC_FULL flushes
+ * automatically; callers that read rendered output without issuing a SYNC_FULL
+ * (tests, benchmarks) must call this first. */
+void sr_flush(sr_context *ctx);
 sr_result sr_get_vi_frame_info(sr_context *ctx, sr_vi_frame_info *info);
 sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out);
 sr_debug_stats sr_get_debug_stats(const sr_context *ctx);

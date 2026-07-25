@@ -37,6 +37,7 @@ PLUGIN_LIBS := -lopengl32 -lgdi32 -luser32
 # ---- Sources ---------------------------------------------------------------
 CORE_SRCS := \
 	src/core/sr.c \
+	src/core/sr_threads.c \
 	src/core/rdp_commands.c \
 	src/core/rdp_memory.c \
 	src/core/framebuffer.c \

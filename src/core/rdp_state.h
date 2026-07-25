@@ -192,6 +192,11 @@ typedef struct rdp_state {
      * and successive draws get independent noise, and it advances across frames
      * on its own. */
     uint32_t primitive_counter;
+    /* Scanline-parallel worker assignment. A worker renders scanline y when
+     * (y - yh) % worker_stride == worker_offset. Default stride 1 / offset 0
+     * renders every scanline (single-threaded). Set per worker before replay. */
+    uint32_t worker_offset;
+    uint32_t worker_stride;
 } rdp_state;
 
 /*
