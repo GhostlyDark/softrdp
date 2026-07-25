@@ -3,7 +3,14 @@
 /* Win32 threading is isolated to this translation unit. */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+/* GetLogicalProcessorInformationEx needs Windows 7; MinGW's default target is
+ * older and would hide the declaration. */
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0601
+#  undef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
+#include <stdlib.h>
 
 typedef struct sr_worker {
     HANDLE thread;
@@ -66,6 +73,48 @@ void sr_threads_init(uint32_t worker_count)
 uint32_t sr_threads_count(void)
 {
     return g_pool.count == 0u ? 1u : g_pool.count;
+}
+
+uint32_t sr_threads_physical_cores(void)
+{
+    /* One RelationProcessorCore record per physical core, regardless of how
+     * many logical processors it exposes - that is exactly the count wanted.
+     * The Ex variant is used rather than GetSystemInfo/dwNumberOfProcessors
+     * because the latter reports logical CPUs, and rather than the non-Ex
+     * variant because that one cannot describe machines with more than one
+     * processor group. */
+    DWORD bytes = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &bytes) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0) {
+        return 1u;
+    }
+
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *buf = malloc(bytes);
+    if (!buf) return 1u;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buf, &bytes)) {
+        free(buf);
+        return 1u;
+    }
+
+    /* Records are variable-length; walk by each one's own Size. The bound must
+     * be the header size, NOT sizeof the struct: that is the size of the whole
+     * union (large enough for a RelationGroup record), so a buffer holding only
+     * the shorter core records would look truncated from the very first one. */
+    const DWORD header = FIELD_OFFSET(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+    uint32_t cores = 0u;
+    DWORD offset = 0;
+    while (bytes - offset >= header) {
+        const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *info =
+            (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)((const char *)buf + offset);
+        /* Guard against a zero Size (would spin) and a Size running past the
+         * buffer (would read out of bounds). */
+        if (info->Size < header || info->Size > bytes - offset) break;
+        if (info->Relationship == RelationProcessorCore) cores++;
+        offset += info->Size;
+    }
+    free(buf);
+
+    return cores == 0u ? 1u : cores;
 }
 
 void sr_threads_run(void (*fn)(void *ctx, uint32_t id, uint32_t count),

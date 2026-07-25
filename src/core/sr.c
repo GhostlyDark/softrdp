@@ -42,10 +42,8 @@ struct sr_context {
      * having every worker replay every command in the batch. */
     bool workers_seeded;
 
-#if SOFTRDP_PROTO_THREADS
-    rdp_state rdp_worker1;
-    tmem_state tmem_worker1;
-#endif
+    rdp_state rdp_worker[SR_THREADS_MAX];
+    tmem_state tmem_worker[SR_THREADS_MAX];
 
     /* Stateful command reader */
     uint32_t cmd_words[SR_MAX_COMMAND_WORDS];
@@ -301,6 +299,35 @@ static bool tmem_load_needs_flush(const sr_context *ctx)
     return false;
 }
 
+/* Threaded batch replay. Commands accumulate into a batch buffer and are
+ * replayed at SYNC_FULL. The replay is split across the worker pool: every
+ * worker replays every command of every batch from its own rdp/tmem state (so
+ * state stays consistent) and renders only its interleaved scanlines. In-order
+ * replay preserves the temporal coupling between texture loads and later draws.
+ *
+ * Set to 0 to always replay serially. The dispatch also collapses on its own
+ * when the pool has a single worker, so this switch is for isolating the
+ * threading during debugging, not something a single-core machine needs.
+ * Command buffering applies either way. */
+#define SOFTRDP_THREADED_REPLAY 1
+
+/* How wide to build the pool. The compile-time switch is a policy input here
+ * rather than a second code path: with threading off the pool is simply built
+ * one worker wide, which is the same shape a single-core machine produces, so
+ * the dispatch below stays one code path for every configuration. */
+static uint32_t replay_worker_count(void)
+{
+#if SOFTRDP_THREADED_REPLAY
+    /* One worker per physical core. Hyperthread siblings share the cache and
+     * the vector units the span loops lean on, and every worker additionally
+     * replays the whole batch's setup work, so pairing workers onto one core
+     * costs more in duplicated replay than it wins in occupancy. */
+    return sr_threads_physical_cores();
+#else
+    return 1u;
+#endif
+}
+
 /* Render the accumulated batch: replay it across the worker pool, then reset. */
 static void cmdbuf_flush(sr_context *ctx)
 {
@@ -314,35 +341,37 @@ static void cmdbuf_flush(sr_context *ctx)
     job.tmem[0] = &ctx->tmem;
     job.result[0] = SR_OK;
 
-#if SOFTRDP_PROTO_THREADS
-    sr_threads_init(2u);
+    sr_threads_init(replay_worker_count());
     const uint32_t workers = sr_threads_count();
-    if (workers > 1u) {
-        for (uint32_t i = 1u; i < workers; i++) job.result[i] = SR_OK;
-        /* Seed the replica once. Both workers replay every command of every
-         * batch from the same state, so they stay identical on their own. */
+
+    /* Seed the helper replicas once. Every worker then replays every command of
+     * every batch from the same state, so they stay identical on their own.
+     * Empty at one worker: there are no helpers, and worker 0 renders straight
+     * from the canonical rdp/tmem installed above. */
+    for (uint32_t i = 1u; i < workers; i++) {
+        job.result[i] = SR_OK;
         if (!ctx->workers_seeded) {
-            ctx->rdp_worker1 = ctx->rdp;
-            ctx->tmem_worker1 = ctx->tmem;
-            ctx->workers_seeded = true;
+            ctx->rdp_worker[i] = ctx->rdp;
+            ctx->tmem_worker[i] = ctx->tmem;
         }
-        job.rdp[1] = &ctx->rdp_worker1;
-        job.tmem[1] = &ctx->tmem_worker1;
-        sr_threads_run(replay_run, &job);
-        ctx->rdp.worker_offset = 0u;
-        ctx->rdp.worker_stride = 1u;
-        for (uint32_t i = 0u; i < workers; i++)
-            if (job.result[i] != SR_OK) ctx->debug.last_result = job.result[i];
-        ctx->cmd_buffer_words = 0u;
-        ctx->fb_color_write_pending = false;
-        ctx->fb_depth_write_pending = false;
-        return;
+        job.rdp[i] = &ctx->rdp_worker[i];
+        job.tmem[i] = &ctx->tmem_worker[i];
     }
-#endif
+    /* Only claim the replicas are seeded if there were any to seed, so the flag
+     * keeps meaning "the helper replicas hold a valid copy". */
+    if (workers > 1u) ctx->workers_seeded = true;
+
+    /* Collapses to a direct call on the caller when the pool is one wide, so
+     * this costs no events and no waits in the serial configurations. */
+    sr_threads_run(replay_run, &job);
+
+    /* replay_run leaves worker 0's split on the canonical state; restore the
+     * whole-frame stride for anything reading rdp outside a replay. */
     ctx->rdp.worker_offset = 0u;
     ctx->rdp.worker_stride = 1u;
-    replay_run(&job, 0u, 1u);
-    if (job.result[0] != SR_OK) ctx->debug.last_result = job.result[0];
+    for (uint32_t i = 0u; i < workers; i++)
+        if (job.result[i] != SR_OK) ctx->debug.last_result = job.result[i];
+
     ctx->cmd_buffer_words = 0u;
     ctx->fb_color_write_pending = false;
     ctx->fb_depth_write_pending = false;
