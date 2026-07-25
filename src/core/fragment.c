@@ -152,9 +152,10 @@ sr_result fragment_finish_packet(sr_memory *memory,
         const uint16_t bit = (uint16_t)(1u << lane);
         packet->alpha[lane] = packet->color[3][lane];
         if (!(active & bit)) continue;
+        const uint32_t scaled_alpha =
+            ((uint32_t)packet->alpha[lane] * packet->coverage[lane] + 4u) >> 3;
         if (state->cvg_times_alpha) {
-            packet->alpha[lane] = (uint16_t)(((uint32_t)packet->alpha[lane] * packet->coverage[lane] + 4u) >> 3);
-            packet->coverage[lane] = (uint8_t)((packet->alpha[lane] >> 5) & 0xfu);
+            packet->coverage[lane] = (uint8_t)((scaled_alpha >> 5) & 0xfu);
             /* With antialiasing disabled the blender gates writes with the
              * original coverage bit, not the alpha-scaled coverage count. */
             if (state->antialias && packet->coverage[lane] == 0u) {
@@ -163,10 +164,12 @@ sr_result fragment_finish_packet(sr_memory *memory,
             }
         }
         if (state->alpha_cvg_select) {
-            if (!state->cvg_times_alpha)
-                packet->alpha[lane] = (uint16_t)packet->coverage[lane] << 5;
-            if (packet->alpha[lane] > 0xffu)
-                packet->alpha[lane] = 0xffu;
+            /* Only ALPHA_CVG_SELECT routes the coverage-scaled value into
+             * alpha. On its own CVG_X_ALPHA updates the coverage and leaves
+             * alpha as the combiner produced it. */
+            const uint32_t value = state->cvg_times_alpha
+                ? scaled_alpha : ((uint32_t)packet->coverage[lane] << 5);
+            packet->alpha[lane] = (uint16_t)(value > 0xffu ? 0xffu : value);
         } else if (alpha_dither_matrix || alpha_dither_noise) {
             uint8_t adith;
             if (alpha_dither_noise) {

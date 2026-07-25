@@ -230,6 +230,28 @@ static void store_texel(uint16_t destination[4][RDP_PACKET_LANES],
 }
 
 /*
+ * A texture fetch cannot fail on hardware: TMEM is 4 KiB and every address
+ * wraps inside it, so a degenerate tile descriptor still yields some texel.
+ * Our samplers report failure when the tile layout has no extent at all
+ * (tmem_tile_sample_layout), which is a property of this implementation, not
+ * of the RDP.
+ *
+ * Dropping the lane would punch a hole in otherwise valid geometry, and
+ * substituting shade has no counterpart in the hardware pipeline. Supply a
+ * defined zero texel instead and let the combiner run: the pixel keeps its
+ * place, and the behaviour is deterministic for an input the hardware leaves
+ * unspecified.
+ */
+static inline void store_unsampled_texels(rdp_fragment_block *block,
+                                          uint32_t lane,
+                                          const rdp_color_pipeline_state *color)
+{
+    const rdp_color zero = {0, 0, 0, 0};
+    if (color->needs_texel0) store_texel(block->texel0, lane, zero);
+    if (color->needs_texel1) store_texel(block->texel1, lane, zero);
+}
+
+/*
  * True when `sample` would reach the compact bilinear path inside
  * tmem_sample_color_fixed5, i.e. it can be sampled by the batched
  * tmem_sample_compact_bilerp_block with identical results. The width/height/
@@ -260,7 +282,6 @@ static SR_ALWAYS_INLINE bool sample_compiled_texture(const tmem_state *tmem,
 
 static SR_ALWAYS_INLINE void sample_triangle_texture_block(
     const rdp_primitive_state *primitive,
-    const raster_decoded_triangle *decoded,
     rdp_fragment_block *block,
     const int32_t next_s[RDP_PACKET_LANES],
     const int32_t next_t[RDP_PACKET_LANES],
@@ -307,10 +328,8 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
                         store_texel(block->texel1, lane, texel1);
                     else
                         store_texel(block->texel1, lane, texels[lane]);
-                } else if (decoded->has_shade) {
-                    block->fallback_mask |= bit;
                 } else {
-                    block->active_mask &= (uint16_t)~bit;
+                    store_unsampled_texels(block, lane, color);
                 }
             }
             return;
@@ -352,10 +371,8 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
                 store_texel(block->texel1, lane, texel0);
             if (!color->needs_texel0 && color->needs_texel1)
                 store_texel(block->texel0, lane, texel1);
-        } else if (decoded->has_shade) {
-            block->fallback_mask |= bit;
         } else {
-            block->active_mask &= (uint16_t)~bit;
+            store_unsampled_texels(block, lane, color);
         }
     }
 }
@@ -533,7 +550,6 @@ static void setup_triangle_full_block(sr_memory *memory,
 {
     block->count = count;
     block->active_mask = count == RDP_PACKET_LANES ? 0xffffu : (uint16_t)((1u << count) - 1u);
-    block->fallback_mask = 0u;
     block->depth_update_mask = 0u;
     block->y = (uint32_t)cursor->y;
     memset(block->coverage, 8, count * sizeof(block->coverage[0]));
@@ -772,18 +788,18 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
             }
             if (uses_lod) {
                 sample_triangle_texture_block(
-                    primitive, decoded, &block, next_s, next_t, next_y_s,
+                    primitive, &block, next_s, next_t, next_y_s,
                     next_y_t, lod_clamp, count, true, RDP_BLOCK_SAMPLER_GENERIC);
             } else {
                 switch (primitive->block_plan.sampler) {
                 case RDP_BLOCK_SAMPLER_RGBA16_POINT:
-                    sample_triangle_texture_block(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_RGBA16_POINT);
+                    sample_triangle_texture_block(primitive, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_RGBA16_POINT);
                     break;
                 case RDP_BLOCK_SAMPLER_RGBA16_BILERP:
-                    sample_triangle_texture_block(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_RGBA16_BILERP);
+                    sample_triangle_texture_block(primitive, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_RGBA16_BILERP);
                     break;
                 default:
-                    sample_triangle_texture_block(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_GENERIC);
+                    sample_triangle_texture_block(primitive, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_GENERIC);
                     break;
                 }
             }
@@ -792,12 +808,6 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
         if (block.active_mask == 0u) continue;
 
         rdp_combiner_evaluate_packet(color_pipeline, &block);
-        for (uint32_t lane = 0; lane < count; lane++) {
-            const uint16_t bit = (uint16_t)(1u << lane);
-            for (uint32_t component = 0; component < 4u; component++)
-                if (block.fallback_mask & bit)
-                    block.color[component][lane] = block.shade[component][lane];
-        }
         sr_result result = fragment_finish_packet(memory, primitive, &block);
         if (result != SR_OK) return result;
         for (uint32_t lane = 0; lane < count; lane++) {
@@ -903,7 +913,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                         const uint16_t bit = (uint16_t)(1u << lane);
                         if (!(live_mask & bit)) continue;
                         if (!(ok & bit)) {
-                            live_mask &= (uint16_t)~bit;
+                            store_unsampled_texels(&packet, lane, color);
                             continue;
                         }
                         rdp_color texel1;
@@ -914,7 +924,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                                 &primitive->texture_cycle1, s_arr[lane], t_arr[lane],
                                 &texel1);
                             if (!ok1) {
-                                live_mask &= (uint16_t)~bit;
+                                store_unsampled_texels(&packet, lane, color);
                                 continue;
                             }
                             if (texel1_batched) texel1 = texels1[lane];
@@ -944,7 +954,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     tmem_sample_color_fixed5(primitive->tmem, &primitive->texture_cycle1,
                                              s, t, &texel1);
                 if (!ok0 || !ok1) {
-                    live_mask &= (uint16_t)~bit;
+                    store_unsampled_texels(&packet, lane, color);
                     continue;
                 }
                 if (color->needs_texel0) store_texel(packet.texel0, lane, texel0);

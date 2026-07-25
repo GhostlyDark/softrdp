@@ -26,7 +26,6 @@ typedef struct rdp_fragment_block {
     uint32_t count;
     uint16_t active_mask;
     uint16_t accepted_mask;
-    uint16_t fallback_mask;
     uint32_t x[RDP_PACKET_LANES];
     uint32_t y;
     uint32_t color_address[RDP_PACKET_LANES];
