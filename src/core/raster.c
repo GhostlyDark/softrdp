@@ -136,30 +136,48 @@ typedef struct raster_edge_cursor {
     int64_t lower[4];
 } raster_edge_cursor;
 
+static inline int32_t edge_origin(int32_t x)
+{
+    return x & ~1;
+}
+
+static inline int32_t edge_step(int32_t slope)
+{
+    return (slope >> 2) & ~1;
+}
+
 static void raster_edge_cursor_init(raster_edge_cursor *cursor,
                                     const raster_triangle_setup *setup,
                                     int y)
 {
     const int64_t yh_base = (int64_t)setup->yh & ~3ll;
+    const int32_t step_major = edge_step(setup->dxhdy);
+    const int32_t step_upper = edge_step(setup->dxmdy);
+    const int32_t step_lower = edge_step(setup->dxldy);
     for (int row = 0; row < 4; row++) {
         const int64_t y_sub = (int64_t)y * 4 + row;
         const int64_t dy_h = y_sub - yh_base;
-        cursor->major[row] = (int64_t)setup->xh +
-            fixed_floor_div((int64_t)setup->dxhdy * dy_h, 4);
-        cursor->upper[row] = (int64_t)setup->xm +
-            fixed_floor_div((int64_t)setup->dxmdy * dy_h, 4);
-        cursor->lower[row] = (int64_t)setup->xl +
-            fixed_floor_div((int64_t)setup->dxldy * (y_sub - setup->ym), 4);
+        cursor->major[row] = (int64_t)edge_origin(setup->xh) + dy_h * step_major;
+        cursor->upper[row] = (int64_t)edge_origin(setup->xm) + dy_h * step_upper;
+        /* The low edge takes over at ym, where the hardware reloads the
+         * accumulator with xl and switches to the dxldy step. */
+        cursor->lower[row] = (int64_t)edge_origin(setup->xl) +
+            (y_sub - setup->ym) * step_lower;
     }
 }
 
 static inline void raster_edge_cursor_advance(raster_edge_cursor *cursor,
                                               const raster_triangle_setup *setup)
 {
+    /* One scanline is four sub-scanline steps of the truncated slope, not one
+     * step of the untruncated one. */
+    const int64_t step_major = 4 * (int64_t)edge_step(setup->dxhdy);
+    const int64_t step_upper = 4 * (int64_t)edge_step(setup->dxmdy);
+    const int64_t step_lower = 4 * (int64_t)edge_step(setup->dxldy);
     for (int row = 0; row < 4; row++) {
-        cursor->major[row] += setup->dxhdy;
-        cursor->upper[row] += setup->dxmdy;
-        cursor->lower[row] += setup->dxldy;
+        cursor->major[row] += step_major;
+        cursor->upper[row] += step_upper;
+        cursor->lower[row] += step_lower;
     }
 }
 
@@ -247,12 +265,12 @@ static bool fill_triangle_span_for_y(const raster_triangle_setup *setup,
     const int64_t y_center = (int64_t)y * 4 + 2;
     const int64_t yh_base = (int64_t)setup->yh & ~3ll;
     const int64_t dy_h = y_center - yh_base;
-    const int64_t xh = (int64_t)setup->xh +
-        fixed_floor_div((int64_t)setup->dxhdy * dy_h, 4);
+    const int64_t xh = (int64_t)edge_origin(setup->xh) +
+        dy_h * edge_step(setup->dxhdy);
     const int64_t xl = y_center < setup->ym
-        ? (int64_t)setup->xm + fixed_floor_div((int64_t)setup->dxmdy * dy_h, 4)
-        : (int64_t)setup->xl + fixed_floor_div(
-            (int64_t)setup->dxldy * (y_center - setup->ym), 4);
+        ? (int64_t)edge_origin(setup->xm) + dy_h * edge_step(setup->dxmdy)
+        : (int64_t)edge_origin(setup->xl) +
+          (y_center - setup->ym) * edge_step(setup->dxldy);
     *span = (raster_span){ .y = y };
     if (setup->flip) {
         span->x0 = fixed_ceil_div(xh, 0x10000);
