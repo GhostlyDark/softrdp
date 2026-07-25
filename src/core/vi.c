@@ -14,6 +14,7 @@
 #define VI_CONTROL_SERRATE (1u << 6)
 #define VI_CONTROL_AA_MODE_SHIFT 8u
 #define VI_CONTROL_DITHER_FILTER (1u << 16)
+#define VI_AA_RESAMP_ONLY 2u
 #define VI_AA_REPLICATE 3u
 #define VI_V_SYNC_NTSC 525u
 #define VI_H_OFFSET_NTSC 108
@@ -222,30 +223,165 @@ static void vi_build_rgba5551_table(void)
     vi_rgba5551_table_ready = true;
 }
 
-/* Plan is VI_SCANOUT_READY, so every address touched here was proven in range
- * during vi_build_scanout_plan(); use the unchecked fast accessors. */
+typedef struct vi_aa_texel {
+    uint8_t r, g, b;
+    uint8_t coverage;
+} vi_aa_texel;
+
+static inline vi_aa_texel vi_fetch_texel(const vi_scanout_plan *plan,
+                                         const sr_memory *memory,
+                                         uint32_t pixel)
+{
+    vi_aa_texel texel;
+    if (plan->bytes_per_pixel == 2u) {
+        /* Neighbours of the first and last row reach outside the region the
+         * plan validated, so wrap explicitly. RDRAM wraps too, and the pixel
+         * that lands there is the one the hardware would read. */
+        const uint32_t address = mask_addr(memory, plan->origin + pixel * 2u);
+        const uint16_t raw = sr_memory_read_be16_fast(memory, address);
+        const sr_rgba8 color = vi_rgba5551_table[raw];
+        texel.r = color.r;
+        texel.g = color.g;
+        texel.b = color.b;
+        texel.coverage = (uint8_t)(((raw & 1u) << 2) |
+            sr_memory_read_hidden_fast(memory, address, raw));
+    } else {
+        const uint32_t address = mask_addr(memory, plan->origin + pixel * 4u);
+        const uint32_t raw = sr_memory_read_be32_fast(memory, address);
+        texel.r = (uint8_t)(raw >> 24);
+        texel.g = (uint8_t)(raw >> 16);
+        texel.b = (uint8_t)(raw >> 8);
+        /* 32bpp keeps all three coverage bits in the alpha byte. */
+        texel.coverage = (uint8_t)((raw >> 5) & 7u);
+    }
+    return texel;
+}
+
+/*
+ * Fold one neighbour into the running lowest/highest and second lowest/highest.
+ * Tracking both incrementally costs four min/max per channel and avoids
+ * collecting the candidates first and scanning them twice.
+ */
+static inline void vi_aa_fold(vi_aa_texel neighbour, uint8_t lo[3], uint8_t hi[3],
+                              uint8_t second_lo[3], uint8_t second_hi[3])
+{
+    if (neighbour.coverage != 7u) return;
+    const uint8_t value[3] = { neighbour.r, neighbour.g, neighbour.b };
+    for (uint32_t c = 0; c < 3u; c++) {
+        const uint8_t v = value[c];
+        const uint8_t raised = v > lo[c] ? v : lo[c];
+        const uint8_t lowered = v < hi[c] ? v : hi[c];
+        if (raised < second_lo[c]) second_lo[c] = raised;
+        if (lowered > second_hi[c]) second_hi[c] = lowered;
+        if (v < lo[c]) lo[c] = v;
+        if (v > hi[c]) hi[c] = v;
+    }
+}
+
+/*
+ * Filter one partially covered pixel in place. The centre colour is whatever
+ * the decode loop already produced, so this never re-reads or re-decodes it;
+ * only the six neighbours are fetched, and those come straight from RDRAM so
+ * they are unfiltered regardless of how far the row has progressed.
+ */
+static void vi_filter_pixel(const vi_scanout_plan *plan, const sr_memory *memory,
+                            uint32_t pixel, uint32_t coverage,
+                            sr_rgba8 *restrict out)
+{
+    const uint32_t stride = plan->source_stride;
+    const uint8_t centre[3] = { out->r, out->g, out->b };
+    uint8_t lo[3] = { centre[0], centre[1], centre[2] };
+    uint8_t hi[3] = { centre[0], centre[1], centre[2] };
+    uint8_t second_lo[3] = { centre[0], centre[1], centre[2] };
+    uint8_t second_hi[3] = { centre[0], centre[1], centre[2] };
+
+    const uint32_t neighbours[6] = {
+        pixel - stride - 1u, pixel - stride + 1u,   /* left up, right up */
+        pixel - 2u,          pixel + 2u,            /* two out, not one  */
+        pixel + stride - 1u, pixel + stride + 1u    /* left down, right down */
+    };
+    for (uint32_t i = 0; i < 6u; i++)
+        vi_aa_fold(vi_fetch_texel(plan, memory, neighbours[i]),
+                   lo, hi, second_lo, second_hi);
+
+    /* Unsigned throughout: the offset may borrow, but the final truncation to
+     * eight bits makes the shift's sign irrelevant. */
+    const uint32_t coeff = 7u - coverage;
+    uint8_t result[3];
+    for (uint32_t c = 0; c < 3u; c++) {
+        const uint32_t offset = (uint32_t)second_lo[c] + second_hi[c] -
+                                ((uint32_t)centre[c] << 1);
+        result[c] = (uint8_t)(((offset * coeff + 4u) >> 3) + centre[c]);
+    }
+    out->r = result[0];
+    out->g = result[1];
+    out->b = result[2];
+}
+
+/*
+ * Plan is VI_SCANOUT_READY, so every address touched here was proven in range
+ * during vi_build_scanout_plan(); use the unchecked fast accessors.
+ *
+ * Coverage is derived from the same word the colour comes from, so enabling AA
+ * costs one hidden-plane byte per pixel at 16bpp and nothing at all at 32bpp,
+ * where the three bits already sit in the word. Splitting the filter out into
+ * its own pass over the row would mean re-reading and re-decoding every centre
+ * pixel just to learn its coverage.
+ *
+ * `apply_aa` is a constant at both call sites, so each pixel format compiles to
+ * a filtered and an unfiltered loop with no per-pixel test.
+ */
+static inline void decode_row_16(const vi_scanout_plan *plan,
+                                 const sr_memory *memory, uint32_t source_y,
+                                 sr_rgba8 *restrict row, bool apply_aa)
+{
+    const uint32_t row_base = plan->origin + source_y * plan->source_stride * 2u;
+    const uint32_t row_first = source_y * plan->source_stride;
+    const uint32_t width = plan->source_width;
+    const sr_rgba8 *restrict table = vi_rgba5551_table;
+    for (uint32_t x = 0; x < width; x++) {
+        const uint32_t address = row_base + x * 2u;
+        const uint16_t raw = sr_memory_read_be16_fast(memory, address);
+        row[x] = table[raw];
+        if (apply_aa) {
+            const uint32_t coverage = (uint32_t)((raw & 1u) << 2) |
+                sr_memory_read_hidden_fast(memory, address, raw);
+            if (coverage != 7u)
+                vi_filter_pixel(plan, memory, row_first + x, coverage, &row[x]);
+        }
+    }
+}
+
+static inline void decode_row_32(const vi_scanout_plan *plan,
+                                 const sr_memory *memory, uint32_t source_y,
+                                 sr_rgba8 *restrict row, bool apply_aa)
+{
+    const uint32_t row_base = plan->origin + source_y * plan->source_stride * 4u;
+    const uint32_t row_first = source_y * plan->source_stride;
+    const uint32_t width = plan->source_width;
+    for (uint32_t x = 0; x < width; x++) {
+        const uint32_t raw = sr_memory_read_be32_fast(memory, row_base + x * 4u);
+        row[x] = (sr_rgba8){(uint8_t)(raw >> 24), (uint8_t)(raw >> 16),
+                            (uint8_t)(raw >> 8), (uint8_t)raw};
+        if (apply_aa) {
+            const uint32_t coverage = (raw >> 5) & 7u;
+            if (coverage != 7u)
+                vi_filter_pixel(plan, memory, row_first + x, coverage, &row[x]);
+        }
+    }
+}
+
 static void decode_row(const vi_scanout_plan *plan,
                        const sr_memory *memory, uint32_t source_y,
                        sr_rgba8 *restrict row)
 {
-    const uint32_t row_base = plan->origin +
-                              source_y * plan->source_stride *
-                              plan->bytes_per_pixel;
-    const uint32_t width = plan->source_width;
+    const bool apply_aa = plan->aa_mode < VI_AA_RESAMP_ONLY;
     if (plan->bytes_per_pixel == 2u) {
-        const sr_rgba8 *restrict table = vi_rgba5551_table;
-        for (uint32_t x = 0; x < width; x++) {
-            const uint16_t raw = sr_memory_read_be16_fast(memory,
-                                                          row_base + x * 2u);
-            row[x] = table[raw];
-        }
+        if (apply_aa) decode_row_16(plan, memory, source_y, row, true);
+        else          decode_row_16(plan, memory, source_y, row, false);
     } else {
-        for (uint32_t x = 0; x < width; x++) {
-            const uint32_t raw = sr_memory_read_be32_fast(memory,
-                                                         row_base + x * 4u);
-            row[x] = (sr_rgba8){(uint8_t)(raw >> 24), (uint8_t)(raw >> 16),
-                                (uint8_t)(raw >> 8), (uint8_t)raw};
-        }
+        if (apply_aa) decode_row_32(plan, memory, source_y, row, true);
+        else          decode_row_32(plan, memory, source_y, row, false);
     }
 }
 
