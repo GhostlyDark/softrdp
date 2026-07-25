@@ -30,7 +30,10 @@ typedef struct rdp_fragment_block {
     uint32_t x[RDP_PACKET_LANES];
     uint32_t y;
     uint32_t color_address[RDP_PACKET_LANES];
-    int64_t depth_fixed[RDP_PACKET_LANES];
+    /* Post-centroid depth, already reduced to the 19-bit domain the depth test
+     * consumes. Snapping in span setup keeps the per-lane shift out of
+     * scalar_depth_test and halves this array against a 16.16 accumulator. */
+    int32_t depth_snapped[RDP_PACKET_LANES];
     uint32_t depth_address[RDP_PACKET_LANES];
     uint16_t depth_value[RDP_PACKET_LANES];
     uint16_t depth_update_mask;

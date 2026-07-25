@@ -367,16 +367,32 @@ static inline int32_t rectangle_sample_coord(int32_t base, int32_t step,
     return shift ? (int32_t)(accumulated >> shift) : (int32_t)accumulated;
 }
 
-static inline int32_t coverage_sample_adjust(int32_t value,
-                                             int32_t dx,
-                                             int32_t dy,
-                                             const raster_coverage *coverage)
+/*
+ * Coverage-centroid adjustment for triangle attributes (shade, depth).
+ *
+ * `first_x` and `first_y` measure the offset of the first covered sub-sample
+ * from the pixel origin, in QUARTER pixels (0..3) -- not centred on the pixel.
+ * Attribute centroid correction adds `off * (derivative >> n)` at a coarse
+ * scale, so a centred offset would inject a constant half-pixel bias that has
+ * nothing to do with where the coverage actually lies.
+ */
+static inline uint8_t shade_centroid_to_u8(int32_t value,
+                                           int32_t ddx, int32_t ddy,
+                                           uint8_t first_x, uint8_t first_y)
 {
-    if (coverage->count == 0u || coverage->count == 8u) return value;
-    const int64_t scaled = (int64_t)dx * coverage->first_x_eighth +
-                           (int64_t)dy * coverage->first_y_eighth;
-    const int64_t correction = scaled >= 0 ? scaled >> 3 : -((-scaled) >> 3);
-    return (int32_t)((int64_t)value + correction);
+    int32_t snapped = (int32_t)((uint32_t)(value >> 14) << 2);
+    snapped += (int32_t)first_x * (ddx >> 14) + (int32_t)first_y * (ddy >> 14);
+    snapped >>= 4;
+    return snapped < 0 ? 0 : (snapped > 255 ? 255 : (uint8_t)snapped);
+}
+
+static inline int32_t depth_centroid_snap(int32_t z,
+                                          int32_t dzdx, int32_t dzdy,
+                                          uint8_t first_x, uint8_t first_y)
+{
+    int32_t snapped = (int32_t)((uint32_t)(z >> 10) << 2);
+    snapped += (int32_t)first_x * (dzdx >> 10) + (int32_t)first_y * (dzdy >> 10);
+    return snapped >> 5;
 }
 
 typedef struct rdp_depth_result {
@@ -428,7 +444,7 @@ static inline uint32_t depth_delta_exponent(uint32_t value)
 
 static inline sr_result scalar_depth_test(sr_memory *memory,
                                           const rdp_primitive_state *primitive,
-                                          const rdp_span_work *cursor,
+                                          int32_t depth_snapped,
                                           uint32_t addr,
                                           uint32_t color_addr,
                                           uint8_t current_coverage,
@@ -441,12 +457,13 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
     }
 
     uint16_t old_stored = 0xffffu;
-    int64_t linear = cursor->depth_fixed;
     uint32_t new_depth;
     if (depth->source_primitive) {
         new_depth = ((uint32_t)depth->primitive_depth << 3) & 0x3ffffu;
     } else {
-        const uint32_t scaled = ((uint32_t)linear >> 13) & 0x7ffffu;
+        /* Depth arrives already centroid-snapped from span setup. Only the
+         * 19-bit overflow fold is left. */
+        const uint32_t scaled = (uint32_t)depth_snapped & 0x7ffffu;
         const uint32_t overflow = (scaled >> 17) & 3u;
         new_depth = overflow < 2u ? scaled & 0x3ffffu :
                     overflow == 2u ? 0x3ffffu : 0u;
@@ -541,10 +558,12 @@ static void setup_triangle_full_block(sr_memory *memory,
         block->x[lane] = cursor->x_begin + (int)lane;
         block->color_address[lane] = mask_addr(memory,
             first_color_address + lane * primitive->framebuffer.bytes_per_pixel);
-        /* Keep depth at the pixel center. Moving neighboring polygons to
-         * different coverage centroids creates unstable seam comparisons. */
-        block->depth_fixed[lane] = cursor->depth_fixed +
-            (int64_t)lane * decoded->depth.dzdx;
+        /* Full coverage: centroid offsets are zero, so this is the plain
+         * shift. setup_triangle_edge_block re-snaps the lanes that are only
+         * partially covered. */
+        block->depth_snapped[lane] = depth_centroid_snap(
+            (int32_t)(cursor->depth_fixed + (int64_t)lane * decoded->depth.dzdx),
+            decoded->depth.dzdx, decoded->depth.dzdy, 0u, 0u);
         const int32_t s = (int32_t)((uint32_t)cursor->s_fixed + lane * (uint32_t)dsdx);
         const int32_t t = (int32_t)((uint32_t)cursor->t_fixed + lane * (uint32_t)dtdx);
         const int32_t w = (int32_t)((uint32_t)cursor->w_fixed + lane * (uint32_t)dwdx);
@@ -603,6 +622,8 @@ static void setup_triangle_edge_block(sr_memory *memory,
             block->active_mask &= (uint16_t)~(1u << lane);
             continue;
         }
+        /* Full coverage means mask 0xff, so both centroid offsets are zero and
+         * setup_triangle_full_block already produced the identical values. */
         if (coverage.count == 8u) continue;
 
         /* Texture coordinates remain at the pixel position. The RDP applies
@@ -610,10 +631,14 @@ static void setup_triangle_edge_block(sr_memory *memory,
         for (uint32_t component = 0; component < 4u; component++) {
             const int32_t interpolated = (int32_t)((uint32_t)shade_base[component] +
                 lane * (uint32_t)shade_dx[component]);
-            block->shade[component][lane] = shade_component_to_u8(
-                coverage_sample_adjust(interpolated, shade_dx[component],
-                    shade_dy[component], &coverage));
+            block->shade[component][lane] = shade_centroid_to_u8(interpolated,
+                shade_dx[component], shade_dy[component],
+                coverage.first_x, coverage.first_y);
         }
+        block->depth_snapped[lane] = depth_centroid_snap(
+            (int32_t)(start.depth_fixed + (int64_t)lane * decoded->depth.dzdx),
+            decoded->depth.dzdx, decoded->depth.dzdy,
+            coverage.first_x, coverage.first_y);
     }
 }
 
@@ -671,17 +696,14 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
             for (uint32_t lane = 0; lane < count; lane++) {
                 const uint16_t bit = (uint16_t)(1u << lane);
                 if (!(block.active_mask & bit)) continue;
-                rdp_span_work lane_work = {
-                    .y = work->y,
-                    .depth_fixed = block.depth_fixed[lane]
-                };
                 rdp_depth_result depth;
                 const uint32_t depth_address = mask_addr(memory,
                     primitive->fragment.depth.image_address +
                     ((uint32_t)work->y * primitive->framebuffer.color_image.width +
                      block.x[0]) * 2u + lane * 2u);
                 const sr_result result = scalar_depth_test(memory, primitive,
-                    &lane_work, depth_address, block.color_address[lane],
+                    block.depth_snapped[lane], depth_address,
+                    block.color_address[lane],
                     block.coverage[lane], &depth);
                 if (result != SR_OK) return result;
                 if (!depth.pass) block.active_mask &= (uint16_t)~bit;
@@ -838,9 +860,9 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     primitive->framebuffer.color_image.width + x;
                 const uint32_t depth_address = mask_addr(memory,
                     primitive->fragment.depth.image_address + pixel * 2u);
-                const rdp_span_work lane_work = { .y = work->y };
+                /* Rectangles carry no depth interpolant;  */
                 const sr_result depth_result = scalar_depth_test(memory, primitive,
-                    &lane_work, depth_address,
+                    0, depth_address,
                     mask_addr(memory, primitive->framebuffer.color_image.address +
                         pixel * primitive->framebuffer.bytes_per_pixel),
                     8u, &depth_results[lane]);

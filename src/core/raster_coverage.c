@@ -17,8 +17,10 @@ raster_coverage raster_coverage_evaluate(const raster_coverage_span *span, int x
     if (x >= span->full_x0 && x <= span->full_x1) {
         result.mask = 0xffu;
         result.count = 8u;
-        result.first_x_eighth = -4;
-        result.first_y_eighth = -4;
+        /* Lowest set bit of 0xff is 0, so the centroid sits at the pixel
+         * origin and the correction term drops out. */
+        result.first_x = 0u;
+        result.first_y = 0u;
         return result;
     }
 
@@ -46,10 +48,11 @@ raster_coverage raster_coverage_evaluate(const raster_coverage_span *span, int x
         uint32_t first = 0u;
         while (!(mask & (uint8_t)(1u << first))) first++;
 #endif
-        const uint32_t row = first >> 1;
-        const uint32_t sample = first & 1u;
-        result.first_x_eighth = (int8_t)(sample_x[row][sample] - 4);
-        result.first_y_eighth = (int8_t)((int32_t)row * 2 - 4);
+        /* Derived from the bit index alone; see raster_coverage.h for why the
+         * layout permits this. Odd sub-rows are staggered half a quarter-pixel
+         * to the right, which is the `first_y & 1` term. */
+        result.first_y = (uint8_t)(first >> 1);
+        result.first_x = (uint8_t)(((first & 1u) << 1) + ((first >> 1) & 1u));
     }
     return result;
 }
