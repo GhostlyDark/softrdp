@@ -22,8 +22,14 @@ static inline sr_result framebuffer_read_memory_address(sr_memory *memory,
     if (size == RDP_SIZE_8BPP) {
         const uint8_t value = sr_memory_read_u8_fast(memory, address);
         pixel->color = (rdp_color){value, value, value, 0xe0u};
+        pixel->coverage = 7u;
     } else if (size == RDP_SIZE_16BPP) {
         const uint16_t value = sr_memory_read_be16_fast(memory, address);
+        /* Coverage bit 2 rides in the stored LSB, bits 1:0 in the hidden
+         * plane. Reading only the LSB would round a three-bit coverage to
+         * "0 or 7", which misfires the blender's overflow test on edges. */
+        const uint8_t coverage = (uint8_t)(((value & 1u) << 2) |
+            sr_memory_read_hidden_fast(memory, address, value));
         /* The blender sees the stored five color bits in the high bits of
          * each channel; unlike texture decode, framebuffer read does not
          * replicate them into the low three bits. */
@@ -31,14 +37,15 @@ static inline sr_result framebuffer_read_memory_address(sr_memory *memory,
             (uint8_t)((value >> 8) & 0xf8u),
             (uint8_t)((value >> 3) & 0xf8u),
             (uint8_t)((value << 2) & 0xf8u),
-            (value & 1u) ? 0xe0u : 0u
+            (uint8_t)(coverage << 5)
         };
+        pixel->coverage = coverage;
     } else if (size == RDP_SIZE_32BPP) {
         const uint32_t value = sr_memory_read_be32_fast(memory, address);
         pixel->color = (rdp_color){(uint8_t)(value >> 24), (uint8_t)(value >> 16),
                                    (uint8_t)(value >> 8), (uint8_t)value & 0xe0u};
+        pixel->coverage = (pixel->color.a >> 5) & 7u;
     } else return SR_ERROR_UNSUPPORTED;
-    pixel->coverage = (pixel->color.a >> 5) & 7u;
     return SR_OK;
 }
 
@@ -54,8 +61,11 @@ static inline sr_result framebuffer_write_color_address(sr_memory *memory,
                                 (pixel_index & 1u) ? color.g : color.r);
         return SR_OK;
     case RDP_SIZE_16BPP:
+        /* rgba5551 packing already carries coverage bit 2 in the LSB, since
+         * the caller hands us alpha as (coverage << 5) | 0x1f. */
         sr_memory_write_be16_fast(memory, address,
                                   pipeline_color_to_rgba5551(color));
+        sr_memory_write_hidden_fast(memory, address, (uint8_t)((color.a >> 5) & 3u));
         return SR_OK;
     case RDP_SIZE_32BPP:
         sr_memory_write_be32_fast(memory, address,
@@ -78,11 +88,30 @@ sr_result framebuffer_fill_rect(sr_memory *memory,
                                 uint32_t worker_offset,
                                 uint32_t worker_stride);
 
+/*
+ * Colour and hidden plane for one 16bpp pixel. Wrapping the address once and
+ * reusing it keeps a store through rdram from forcing the compiler to reload
+ * rdram_size and repeat the mask for the second write.
+ *
+ * Copy and fill do not run the coverage unit: the stored LSB is replicated into
+ * the hidden bits, so the pixel reads back as fully covered or not at all.
+ */
+static inline bool framebuffer_store_rgba5551(sr_memory *memory, uint32_t address,
+                                              uint16_t value)
+{
+    if (!memory || !memory->rdram) return false;
+    const uint32_t masked = mask_addr(memory, address);
+    sr_memory_write_be16_fast(memory, masked, value);
+    sr_memory_write_hidden_fast(memory, masked, (value & 1u) ? 3u : 0u);
+    return true;
+}
+
 static inline bool write_fill_pixel_16(sr_memory *memory, const rdp_framebuffer_state *state, uint32_t x, uint32_t y)
 {
     const uint32_t pixel = y * state->color_image.width + x;
     const uint16_t value = (pixel & 1u) ? (uint16_t)state->fill_color : (uint16_t)(state->fill_color >> 16);
-    return sr_memory_write_be16(memory, state->color_image.address + pixel * 2u, value);
+    return framebuffer_store_rgba5551(memory,
+                                      state->color_image.address + pixel * 2u, value);
 }
 
 static inline bool write_fill_pixel_32(sr_memory *memory, const rdp_framebuffer_state *state, uint32_t x, uint32_t y)
@@ -103,7 +132,8 @@ static inline sr_result framebuffer_write_rgba5551(sr_memory *memory, const rdp_
         return SR_OK;
     }
     case RDP_SIZE_16BPP:
-        sr_memory_write_be16(memory, state->color_image.address + pixel * 2u, texel);
+        framebuffer_store_rgba5551(memory,
+                                   state->color_image.address + pixel * 2u, texel);
         return SR_OK;
     case RDP_SIZE_32BPP:
         sr_memory_write_be32(memory, state->color_image.address + pixel * 4u, pipeline_color_to_rgba8888(pipeline_rgba5551_to_color(texel)));
@@ -126,7 +156,8 @@ static inline sr_result framebuffer_write_color(sr_memory *memory, const rdp_fra
         return SR_OK;
     }
     case RDP_SIZE_16BPP:
-        sr_memory_write_be16(memory, state->color_image.address + pixel * 2u, pipeline_color_to_rgba5551(color));
+        framebuffer_store_rgba5551(memory, state->color_image.address + pixel * 2u,
+                                   pipeline_color_to_rgba5551(color));
         return SR_OK;
     case RDP_SIZE_32BPP:
         sr_memory_write_be32(memory, state->color_image.address + pixel * 4u, pipeline_color_to_rgba8888(color));

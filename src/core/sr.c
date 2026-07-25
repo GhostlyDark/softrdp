@@ -544,6 +544,7 @@ void sr_destroy(sr_context *ctx)
 {
     if (!ctx) return;
     free(ctx->cmd_buffer);
+    sr_memory_release(&ctx->memory);
     free(ctx);
 
     /* Join the workers once nothing is left to render. Letting them run to

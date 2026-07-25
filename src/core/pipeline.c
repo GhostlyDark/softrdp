@@ -492,9 +492,13 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
         const uint32_t old_depth = rdp_depth_decompress(old_stored);
         const bool maximum = old_depth == 0x3ffffu;
         const bool in_front = new_depth < old_depth;
-        /* RDRAM retains the upper depth-delta exponent bits. Do not invent
-         * missing low bits: that greatly widens interpenetrating depth tests
-         * and lets unrelated surface triangles overwrite foreground pixels. */
+        /* Only the upper two bits of the four-bit delta exponent survive in
+         * the stored halfword. The lower two belong in the hidden plane, which
+         * this path deliberately does not maintain: their only consumer is the
+         * coplanar handling (precision_factor / force_coplanar) that is not
+         * implemented, so carrying them would cost a load per depth-tested
+         * pixel to feed a comparison that cannot use them yet. Reinstate the
+         * two together. */
         const uint32_t raw_memory_delta = (old_stored & 3u) << 2;
         const uint32_t delta = highest_depth_delta(depth->pixel_delta |
                                                    (1u << raw_memory_delta));

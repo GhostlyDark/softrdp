@@ -1,13 +1,17 @@
 #include "framebuffer.h"
 
+#include <string.h>
+
 /* The destination is 32-bit aligned before entering this loop. Keeping the
  * loop as one restrict-qualified repeated store lets the compiler vectorize
  * it without understanding RDRAM byte swapping or pixel formats. */
-static void fill_repeated_words(uint8_t *rdram, uint32_t address,
-                                uint32_t value, uint32_t word_count)
+static inline void fill_repeated_words(uint8_t *rdram, uint32_t address,
+                                       uint32_t value, uint32_t count)
 {
-    uint32_t *restrict destination = (uint32_t *)(void *)(rdram + address);
-    for (uint32_t i = 0; i < word_count; i++) destination[i] = value;
+    uint32_t *dst = (uint32_t *)(void *)&rdram[address];
+    for (uint32_t i = 0; i < count; i++) {
+        dst[i] = value;
+    }
 }
 
 static bool fill_rect_8(sr_memory *memory, const rdp_framebuffer_state *state,
@@ -49,10 +53,25 @@ static bool fill_rect_16(sr_memory *memory, const rdp_framebuffer_state *state,
 {
     const uint32_t width = state->color_image.width;
     const uint32_t count = x1 - x0 + 1u;
+    /* Coverage for filled pixels comes from the stored LSB replicated into the
+     * hidden bits. The two halfwords of fill_color can differ, so only a run
+     * whose halves agree can be cleared with a single memset. */
+    const uint8_t hidden_lo = ((uint16_t)state->fill_color & 1u) ? 3u : 0u;
+    const uint8_t hidden_hi = ((uint16_t)(state->fill_color >> 16) & 1u) ? 3u : 0u;
     for (uint32_t y = y0; y <= y1; y++) {
         if ((y % stride) != offset) continue;
         uint32_t pixel = y * width + x0;
         uint32_t address = state->color_image.address + pixel * 2u;
+        if (memory->hidden) {
+            const uint32_t base = mask_addr(memory, address) >> 1;
+            if (hidden_lo == hidden_hi) {
+                memset(&memory->hidden[base], hidden_lo, count);
+            } else {
+                for (uint32_t i = 0; i < count; i++)
+                    memory->hidden[base + i] =
+                        ((pixel + i) & 1u) ? hidden_lo : hidden_hi;
+            }
+        }
         uint32_t remaining = count;
         if (remaining && (address & 3u)) {
             const uint16_t value = (pixel & 1u) ? (uint16_t)state->fill_color
