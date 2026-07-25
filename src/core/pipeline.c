@@ -7,13 +7,14 @@
 
 #include <string.h>
 #include <immintrin.h>
-extern "C" {
+
 #include "pipeline.h"
 #include "framebuffer.h"
 #include "rdp_memory.h"
 #include "tmem.h"
 #include "fragment.h"
-}
+
+#define SR_ALWAYS_INLINE __attribute__((always_inline)) inline
 
 pipeline_outputs pipeline_combine_pixel(const rdp_color_pipeline_state *state, const pipeline_inputs *inputs)
 {
@@ -243,23 +244,21 @@ static inline bool sampler_batchable_compact(const rdp_texture_sample_state *s)
             sc == RDP_SAMPLER_I8_BILERP || sc == RDP_SAMPLER_IA8_BILERP);
 }
 
-template <rdp_block_sampler_kind Sampler>
-static inline bool sample_compiled_texture(const tmem_state *tmem,
+static SR_ALWAYS_INLINE bool sample_compiled_texture(const tmem_state *tmem,
                                            const rdp_texture_sample_state *sample,
                                            int32_t s, int32_t t,
-                                           rdp_color *color)
+                                           rdp_color *color, rdp_block_sampler_kind sampler)
 {
-    if constexpr (Sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
+    if (sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
         return tmem_sample_rgba16_bilerp_fixed5(tmem, sample, s, t, color);
-    } else if constexpr (Sampler == RDP_BLOCK_SAMPLER_RGBA16_POINT) {
+    } else if (sampler == RDP_BLOCK_SAMPLER_RGBA16_POINT) {
         return tmem_sample_rgba16_point_fixed5(tmem, sample, s, t, color);
     } else {
         return tmem_sample_color_fixed5(tmem, sample, s, t, color);
     }
 }
 
-template <rdp_block_sampler_kind Sampler>
-static void sample_triangle_texture_block(
+static SR_ALWAYS_INLINE void sample_triangle_texture_block(
     const rdp_primitive_state *primitive,
     const raster_decoded_triangle *decoded,
     rdp_fragment_block *block,
@@ -269,13 +268,13 @@ static void sample_triangle_texture_block(
     const int32_t next_y_t[RDP_PACKET_LANES],
     const bool lod_clamp[RDP_PACKET_LANES],
     uint32_t count,
-    bool uses_lod)
+    bool uses_lod, rdp_block_sampler_kind sampler)
 {
     const rdp_color_pipeline_state *color = &primitive->color;
     const tmem_state *tmem = primitive->tmem;
     /* Hot path: single-cycle RGBA16 bilinear triangles (no LOD) sample the whole
      * packet through the batched, invariant-hoisted sampler. */
-    if constexpr (Sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
+    if (sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
         if (!uses_lod && color->needs_texel0) {
             rdp_color texels[RDP_PACKET_LANES];
             const uint16_t ok = tmem_sample_rgba16_bilerp_block(
@@ -343,7 +342,7 @@ static void sample_triangle_texture_block(
         }
         rdp_color texel0, texel1;
         const bool ok0 = !color->needs_texel0 ||
-            sample_compiled_texture<Sampler>(tmem, texture0, s, t, &texel0);
+            sample_compiled_texture(tmem, texture0, s, t, &texel0, sampler);
         const bool ok1 = !color->needs_texel1 ||
             tmem_sample_color_fixed5(tmem, texture1, s, t, &texel1);
         if (ok0 && ok1) {
@@ -750,19 +749,19 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
                 }
             }
             if (uses_lod) {
-                sample_triangle_texture_block<RDP_BLOCK_SAMPLER_GENERIC>(
+                sample_triangle_texture_block(
                     primitive, decoded, &block, next_s, next_t, next_y_s,
-                    next_y_t, lod_clamp, count, true);
+                    next_y_t, lod_clamp, count, true, RDP_BLOCK_SAMPLER_GENERIC);
             } else {
                 switch (primitive->block_plan.sampler) {
                 case RDP_BLOCK_SAMPLER_RGBA16_POINT:
-                    sample_triangle_texture_block<RDP_BLOCK_SAMPLER_RGBA16_POINT>(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false);
+                    sample_triangle_texture_block(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_RGBA16_POINT);
                     break;
                 case RDP_BLOCK_SAMPLER_RGBA16_BILERP:
-                    sample_triangle_texture_block<RDP_BLOCK_SAMPLER_RGBA16_BILERP>(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false);
+                    sample_triangle_texture_block(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_RGBA16_BILERP);
                     break;
                 default:
-                    sample_triangle_texture_block<RDP_BLOCK_SAMPLER_GENERIC>(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false);
+                    sample_triangle_texture_block(primitive, decoded, &block, next_s, next_t, next_y_s, next_y_t, lod_clamp, count, false, RDP_BLOCK_SAMPLER_GENERIC);
                     break;
                 }
             }
@@ -793,11 +792,11 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
     return SR_OK;
 }
 
-template <rdp_block_sampler_kind Sampler>
-static sr_result pipeline_render_rectangle_span_specialized(
+static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                                          sr_memory *memory,
                                          const rdp_primitive_state *primitive,
-                                         const rdp_span_work *work)
+                                         const rdp_span_work *work,
+                                         rdp_block_sampler_kind sampler)
 {
     if (!memory || !primitive || !work) {
         return SR_ERROR_INVALID_ARGUMENT;
@@ -855,7 +854,7 @@ static sr_result pipeline_render_rectangle_span_specialized(
             bool sampled = false;
             /* Hot path: single-cycle RGBA16 bilinear rectangles sample the whole
              * packet through the batched, invariant-hoisted sampler. */
-            if constexpr (Sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
+            if (sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
                 if (color->needs_texel0) {
                     int32_t s_arr[RDP_PACKET_LANES];
                     int32_t t_arr[RDP_PACKET_LANES];
@@ -917,8 +916,8 @@ static sr_result pipeline_render_rectangle_span_specialized(
                     work->dtdx_fixed, offset + lane, work->texture_coord_shift);
                 rdp_color texel0, texel1;
                 const bool ok0 = !color->needs_texel0 ||
-                    sample_compiled_texture<Sampler>(primitive->tmem,
-                                             &primitive->texture, s, t, &texel0);
+                    sample_compiled_texture(primitive->tmem,
+                                             &primitive->texture, s, t, &texel0, sampler);
                 const bool ok1 = !color->needs_texel1 ||
                     tmem_sample_color_fixed5(primitive->tmem, &primitive->texture_cycle1,
                                              s, t, &texel1);
@@ -968,11 +967,11 @@ sr_result pipeline_render_rectangle_span(sr_memory *memory,
     if (!primitive) return SR_ERROR_INVALID_ARGUMENT;
     switch (primitive->block_plan.sampler) {
     case RDP_BLOCK_SAMPLER_RGBA16_POINT:
-        return pipeline_render_rectangle_span_specialized<RDP_BLOCK_SAMPLER_RGBA16_POINT>(memory, primitive, work);
+        return pipeline_render_rectangle_span_specialized(memory, primitive, work, RDP_BLOCK_SAMPLER_RGBA16_POINT);
     case RDP_BLOCK_SAMPLER_RGBA16_BILERP:
-        return pipeline_render_rectangle_span_specialized<RDP_BLOCK_SAMPLER_RGBA16_BILERP>(memory, primitive, work);
+        return pipeline_render_rectangle_span_specialized(memory, primitive, work, RDP_BLOCK_SAMPLER_RGBA16_BILERP);
     default:
-        return pipeline_render_rectangle_span_specialized<RDP_BLOCK_SAMPLER_GENERIC>(memory, primitive, work);
+        return pipeline_render_rectangle_span_specialized(memory, primitive, work, RDP_BLOCK_SAMPLER_GENERIC);
     }
 }
 

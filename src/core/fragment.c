@@ -1,8 +1,8 @@
-extern "C" {
 #include "fragment.h"
 #include "blender.h"
 #include "framebuffer.h"
-}
+
+#define SR_ALWAYS_INLINE __attribute__((always_inline)) inline
 
 /* Shared by RGB and alpha dither. Index 0 is the "magic square" pattern used by
  * even dither modes, index 1 the Bayer pattern used by odd modes. */
@@ -39,11 +39,11 @@ static rdp_color dither_rgb(rdp_color color, uint8_t mode, uint32_t x, uint32_t 
     return color;
 }
 
-template <rdp_texture_size Size>
-static sr_result finish_color_lanes(sr_memory *memory,
+static SR_ALWAYS_INLINE sr_result finish_color_lanes(sr_memory *memory,
                                     const rdp_primitive_state *primitive,
                                     rdp_fragment_block *packet,
-                                    uint16_t active)
+                                    uint16_t active,
+                                    rdp_texture_size size)
 {
     const rdp_fragment_state *state = &primitive->fragment;
     /* The framebuffer read is the most expensive part of the lane and only
@@ -83,7 +83,7 @@ static sr_result finish_color_lanes(sr_memory *memory,
         const bool need_read = packet->coverage[lane] < 8u
             ? read_unless_full_coverage : read_always;
         const sr_result result = framebuffer_read_memory_address(
-            memory, Size, packet->color_address[lane],
+            memory, size, packet->color_address[lane],
             need_read, &memory_pixel);
         if (result != SR_OK) return result;
         const uint8_t memory_coverage = memory_pixel.coverage;
@@ -111,17 +111,16 @@ static sr_result finish_color_lanes(sr_memory *memory,
         pixel.a = (uint8_t)((final_coverage << 5) | 0x1fu);
         const uint32_t pixel_index = packet->y *
             primitive->framebuffer.color_image.width + packet->x[lane];
-        if constexpr (Size == RDP_SIZE_16BPP)
+        if (size == RDP_SIZE_16BPP)
             pixel = dither_rgb(pixel, state->rgb_dither, packet->x[lane], packet->y,
                                primitive->color.primitive_counter);
         const sr_result write_result = framebuffer_write_color_address(
-            memory, Size, packet->color_address[lane], pixel_index, pixel);
+            memory, size, packet->color_address[lane], pixel_index, pixel);
         if (write_result != SR_OK) return write_result;
     }
     return SR_OK;
 }
 
-extern "C"
 sr_result fragment_finish_packet(sr_memory *memory,
                                  const rdp_primitive_state *primitive,
                                  rdp_fragment_block *packet)
@@ -198,11 +197,11 @@ sr_result fragment_finish_packet(sr_memory *memory,
      * packet so reads, dithering, packing, and writes specialize together. */
     switch (primitive->framebuffer.color_image.size) {
     case RDP_SIZE_8BPP:
-        return finish_color_lanes<RDP_SIZE_8BPP>(memory, primitive, packet, active);
+        return finish_color_lanes(memory, primitive, packet, active, RDP_SIZE_8BPP);
     case RDP_SIZE_16BPP:
-        return finish_color_lanes<RDP_SIZE_16BPP>(memory, primitive, packet, active);
+        return finish_color_lanes(memory, primitive, packet, active, RDP_SIZE_16BPP);
     case RDP_SIZE_32BPP:
-        return finish_color_lanes<RDP_SIZE_32BPP>(memory, primitive, packet, active);
+        return finish_color_lanes(memory, primitive, packet, active, RDP_SIZE_32BPP);
     default:
         return SR_ERROR_UNSUPPORTED;
     }

@@ -1,16 +1,12 @@
 ifeq ($(origin CC),default)
 CC := gcc
 endif
-ifeq ($(origin CXX),default)
-CXX := g++
-endif
 ifeq ($(origin RM),default)
 RM := del /Q
 endif
 
 # 32-bit MinGW cross toolchain (Project64 target)
 PJ64_CC  ?= i686-w64-mingw32-gcc
-PJ64_CXX ?= i686-w64-mingw32-g++
 
 # build   = 64-bit objects + mupen64plus DLL
 # build32 = 32-bit objects + Project64 DLL
@@ -22,13 +18,6 @@ SOFTRDP_LOG ?= 0
 
 CFLAGS ?= -O3 -g -flto
 CFLAGS += -mavx2 -std=c17 -Wall -Wextra -Wpedantic -MMD -MP -Isrc \
-	-DSOFTRDP_ENABLE_LOG=$(SOFTRDP_LOG)
-
-CXXFLAGS ?= -O3 -g -flto
-CXXFLAGS += -mavx2 -std=gnu++20 -Drestrict=__restrict -Wall -Wextra -Wpedantic \
-	-Wno-narrowing -Wno-c99-extensions \
-	-Wno-missing-field-initializers -Wno-missing-designated-field-initializers \
-	-Wno-missing-braces -MMD -MP -Isrc \
 	-DSOFTRDP_ENABLE_LOG=$(SOFTRDP_LOG)
 
 LDFLAGS ?= -flto
@@ -97,12 +86,6 @@ $(BUILD_DIR) $(BUILD32_DIR):
 $(BUILD_DIR)/core_%.o: src/core/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# pipeline.c and fragment.c are compiled as C++.
-$(BUILD_DIR)/core_pipeline.o: src/core/pipeline.c | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -x c++ -c $< -o $@
-$(BUILD_DIR)/core_fragment.o: src/core/fragment.c | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -x c++ -c $< -o $@
-
 $(BUILD_DIR)/m64p_%.o: src/plugin/mupen64plus/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(BUILD_DIR)/present_%.o: src/present/%.c | $(BUILD_DIR)
@@ -111,11 +94,6 @@ $(BUILD_DIR)/present_%.o: src/present/%.c | $(BUILD_DIR)
 # ---- Compile: 32-bit (MinGW cross) -----------------------------------------
 $(BUILD32_DIR)/core_%.o: src/core/%.c | $(BUILD32_DIR)
 	$(PJ64_CC) $(CFLAGS) -c $< -o $@
-
-$(BUILD32_DIR)/core_pipeline.o: src/core/pipeline.c | $(BUILD32_DIR)
-	$(PJ64_CXX) $(CXXFLAGS) -x c++ -c $< -o $@
-$(BUILD32_DIR)/core_fragment.o: src/core/fragment.c | $(BUILD32_DIR)
-	$(PJ64_CXX) $(CXXFLAGS) -x c++ -c $< -o $@
 
 $(BUILD32_DIR)/pj64_%.o: src/plugin/pj64/%.c | $(BUILD32_DIR)
 	$(PJ64_CC) $(CFLAGS) -c $< -o $@
