@@ -46,6 +46,32 @@ static sr_result finish_color_lanes(sr_memory *memory,
                                     uint16_t active)
 {
     const rdp_fragment_state *state = &primitive->fragment;
+    /* The framebuffer read is the most expensive part of the lane and only
+     * matters when something downstream actually consumes the result.
+     *
+     * The memory color reaches the blender through the compiled input mask,
+     * which already covers the color_a/color_b/factor_b selectors of every
+     * evaluated cycle - including the bypass paths taken when blending is
+     * disabled, which still return color_source(memory).
+     *
+     * The memory coverage feeds two consumers. COVERAGE_DEST uses it directly
+     * for wrap (1) and save (3), and for clamp (0) whenever the blend is
+     * enabled - which without antialiasing means force_blend. It also feeds
+     * the overflow flag, but that is only observable through blend_enable
+     * (antialias) and coverage_wrap (color_on_cvg), and with full coverage the
+     * sum overflows for every possible memory value, so the read cannot change
+     * the flag. */
+    const uint8_t coverage_dest = (uint8_t)(state->coverage_dest & 3u);
+    const bool needs_memory_color =
+        (state->blend.input_mask & RDP_BLENDER_INPUT_MEMORY) != 0u;
+    const bool needs_memory_coverage =
+        coverage_dest == 1u || coverage_dest == 3u ||
+        (coverage_dest == 0u && state->blend.force_blend);
+    const bool needs_overflow = state->antialias || state->color_on_cvg;
+    const bool read_unless_full_coverage = state->blend.image_read &&
+        (needs_memory_color || needs_memory_coverage || needs_overflow);
+    const bool read_always = state->blend.image_read &&
+        (needs_memory_color || needs_memory_coverage);
     for (uint32_t lane = 0; lane < packet->count; lane++) {
         const uint16_t bit = (uint16_t)(1u << lane);
         if (!(active & bit)) continue;
@@ -54,9 +80,11 @@ static sr_result finish_color_lanes(sr_memory *memory,
             (uint8_t)packet->color[2][lane], (uint8_t)packet->color[3][lane]
         };
         rdp_memory_pixel memory_pixel;
+        const bool need_read = packet->coverage[lane] < 8u
+            ? read_unless_full_coverage : read_always;
         const sr_result result = framebuffer_read_memory_address(
             memory, Size, packet->color_address[lane],
-            state->blend.image_read, &memory_pixel);
+            need_read, &memory_pixel);
         if (result != SR_OK) return result;
         const uint8_t memory_coverage = memory_pixel.coverage;
         const bool overflow = ((packet->coverage[lane] + memory_coverage) & 8u) != 0u;

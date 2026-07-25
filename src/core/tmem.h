@@ -79,8 +79,7 @@ static inline uint32_t tmem_physical_word_byte(uint32_t byte)
 
 static inline int32_t fixed5_floor_to_texel(int32_t coord)
 {
-    const int64_t value = coord;
-    return value >= 0 ? (int32_t)(value / 32) : (int32_t)-(((-value) + 31) / 32);
+    return coord >> 5;
 }
 
 static inline bool resolve_tile_axis(int32_t coord,
