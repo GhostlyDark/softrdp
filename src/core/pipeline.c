@@ -415,6 +415,7 @@ static inline int32_t depth_centroid_snap(int32_t z,
 typedef struct rdp_depth_result {
     bool pass;
     bool update;
+    bool farther;
     uint32_t address;
     uint16_t compressed;
 } rdp_depth_result;
@@ -468,7 +469,7 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
                                           rdp_depth_result *result)
 {
     const rdp_depth_state *depth = &primitive->fragment.depth;
-    *result = (rdp_depth_result){ .pass = true };
+    *result = (rdp_depth_result){ .pass = true, .farther = true };
     if ((!primitive->triangle.has_depth && !depth->source_primitive) || depth->image_address == 0) {
         return SR_OK;
     }
@@ -499,6 +500,7 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
                                                    (1u << raw_memory_delta));
         const bool nearer = new_depth <= old_depth + delta * 8u;
         const bool farther = new_depth + delta * 8u >= old_depth;
+        result->farther = farther;
         bool overflow = true;
         if ((depth->mode & 3u) < 2u && current_coverage != 8u) {
             uint8_t memory_coverage = 7u;
@@ -551,6 +553,7 @@ static void setup_triangle_full_block(sr_memory *memory,
     block->count = count;
     block->active_mask = count == RDP_PACKET_LANES ? 0xffffu : (uint16_t)((1u << count) - 1u);
     block->depth_update_mask = 0u;
+    block->depth_farther_mask = 0xffffu;
     block->y = (uint32_t)cursor->y;
     memset(block->coverage, 8, count * sizeof(block->coverage[0]));
     if (!(primitive->block_plan.stages & RDP_BLOCK_STAGE_TEXTURE)) {
@@ -723,6 +726,7 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
                     block.coverage[lane], &depth);
                 if (result != SR_OK) return result;
                 if (!depth.pass) block.active_mask &= (uint16_t)~bit;
+                if (!depth.farther) block.depth_farther_mask &= (uint16_t)~bit;
                 if (depth.update) {
                     block.depth_update_mask |= bit;
                     block.depth_address[lane] = depth.address;
@@ -844,6 +848,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
         rdp_fragment_block packet;
         rdp_depth_result depth_results[RDP_PACKET_LANES] = {0};
         packet.count = count;
+        packet.depth_farther_mask = 0xffffu;
         uint16_t live_mask = count == RDP_PACKET_LANES ? 0xffffu
             : (uint16_t)((1u << count) - 1u);
         for (uint32_t lane = 0; lane < count; lane++) {
@@ -878,6 +883,8 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     8u, &depth_results[lane]);
                 if (depth_result != SR_OK) return depth_result;
                 if (!depth_results[lane].pass) live_mask &= (uint16_t)~bit;
+                if (!depth_results[lane].farther)
+                    packet.depth_farther_mask &= (uint16_t)~bit;
             }
         }
         if (live_mask == 0u) continue;

@@ -88,8 +88,11 @@ static SR_ALWAYS_INLINE sr_result finish_color_lanes(sr_memory *memory,
         if (result != SR_OK) return result;
         const uint8_t memory_coverage = memory_pixel.coverage;
         const bool overflow = ((packet->coverage[lane] + memory_coverage) & 8u) != 0u;
+        /* The coverage blend also requires the depth test's `farther`: an
+         * edge pixel in front of what is already there is written opaque. */
+        const bool farther = (packet->depth_farther_mask & bit) != 0u;
         const bool blend_enable = state->blend.force_blend ||
-                                  (state->antialias && !overflow);
+                                  (state->antialias && !overflow && farther);
         /* COLOR_ON_CVG affects only the final blender cycle. In two-cycle
          * mode cycle 0 must still produce the final cycle's pixel input. */
         pixel = rdp_blender_evaluate_coverage(

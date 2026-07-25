@@ -36,6 +36,9 @@ typedef struct rdp_fragment_block {
     uint32_t depth_address[RDP_PACKET_LANES];
     uint16_t depth_value[RDP_PACKET_LANES];
     uint16_t depth_update_mask;
+    /* Per lane: the depth test's `farther` result, which gates the coverage
+     * blend. Set for every lane that did not run a depth compare. */
+    uint16_t depth_farther_mask;
     int32_t s[RDP_PACKET_LANES];
     int32_t t[RDP_PACKET_LANES];
     int32_t w[RDP_PACKET_LANES];
