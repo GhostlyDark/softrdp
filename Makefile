@@ -34,10 +34,13 @@ CXXFLAGS += -mavx2 -std=gnu++20 -Drestrict=__restrict -Wall -Wextra -Wpedantic \
 LDFLAGS ?= -flto
 PLUGIN_LIBS := -lopengl32 -lgdi32 -luser32
 
-# ---- Sources ---------------------------------------------------------------
+# Platform layer: the only core sources tied to an OS. A port swaps this list
+# for its own <name>_<platform>.c files and leaves CORE_SRCS untouched.
+PLATFORM_SRCS := \
+	src/core/sr_threads_win32.c
+
 CORE_SRCS := \
 	src/core/sr.c \
-	src/core/sr_threads.c \
 	src/core/rdp_commands.c \
 	src/core/rdp_memory.c \
 	src/core/framebuffer.c \
@@ -51,6 +54,8 @@ CORE_SRCS := \
 	src/core/span_setup.c \
 	src/core/pipeline.c \
 	src/core/vi.c
+
+CORE_SRCS += $(PLATFORM_SRCS)
 
 PJ64_SRCS := \
 	src/plugin/pj64/pj64_gfx.c \

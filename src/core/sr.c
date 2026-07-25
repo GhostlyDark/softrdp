@@ -511,6 +511,12 @@ static void capture_texture_debug(sr_debug_stats *debug, const rdp_state *state,
     debug->last_tile_th = tile->th;
 }
 
+/* Live renderer contexts. The worker pool is process-wide but exists only to
+ * serve them, so it is torn down with the last one. This counts create/destroy
+ * pairs - e.g. a plugin rebuilding its context on ROM switch - not concurrent
+ * use; a context is not thread-safe to begin with. */
+static uint32_t g_live_contexts;
+
 sr_context *sr_create(const sr_host_interface *host)
 {
     sr_context *ctx = calloc(1, sizeof(*ctx));
@@ -524,6 +530,7 @@ sr_context *sr_create(const sr_host_interface *host)
     vi_init(&ctx->vi);
     ctx->scissor_yhi = 480u << 2;  /* matches rdp_state_init's scissor default */
     pipeline_compile_cache_reset();
+    g_live_contexts++;
     return ctx;
 }
 
@@ -538,6 +545,13 @@ void sr_destroy(sr_context *ctx)
     if (!ctx) return;
     free(ctx->cmd_buffer);
     free(ctx);
+
+    /* Join the workers once nothing is left to render. Letting them run to
+     * process exit is survivable on Windows, but this code ships as a plugin
+     * that the host can unload: a worker parked in a library that has just been
+     * unmapped takes the process down on the next plugin swap. */
+    if (g_live_contexts > 0u && --g_live_contexts == 0u)
+        sr_threads_shutdown();
 }
 
 void sr_set_host(sr_context *ctx, const sr_host_interface *host)

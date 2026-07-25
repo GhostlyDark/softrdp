@@ -117,6 +117,42 @@ uint32_t sr_threads_physical_cores(void)
     return cores == 0u ? 1u : cores;
 }
 
+void sr_threads_shutdown(void)
+{
+    const uint32_t count = g_pool.count;
+    if (count <= 1u) {
+        /* Nothing was ever created; just reopen the pool for a later init. */
+        g_pool.count = 0u;
+        return;
+    }
+
+    /* Release the helpers with the flag already set, so each wakes up, sees it
+     * and returns instead of dispatching. */
+    g_pool.shutting_down = 1;
+    for (uint32_t i = 1u; i < count; i++)
+        SetEvent(g_pool.workers[i].start);
+
+    for (uint32_t i = 1u; i < count; i++) {
+        sr_worker *w = &g_pool.workers[i];
+        /* Join on the thread, not on its done event: the event only says the
+         * worker decided to leave, while the thread handle also covers it
+         * actually finishing. Closing the events it waits on - or unmapping
+         * this code - before that point is what has to be ruled out. */
+        WaitForSingleObject(w->thread, INFINITE);
+        CloseHandle(w->thread);
+        CloseHandle(w->start);
+        CloseHandle(w->done);
+        w->thread = NULL;
+        w->start = NULL;
+        w->done = NULL;
+    }
+
+    g_pool.shutting_down = 0;
+    g_pool.fn = NULL;
+    g_pool.ctx = NULL;
+    g_pool.count = 0u;
+}
+
 void sr_threads_run(void (*fn)(void *ctx, uint32_t id, uint32_t count),
                     void *ctx)
 {
