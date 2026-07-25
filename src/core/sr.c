@@ -27,6 +27,21 @@ struct sr_context {
     uint32_t cmd_buffer_words;
     uint32_t cmd_buffer_capacity;
 
+    /* Framebuffer-into-texture read-after-write hazard tracking */
+    uint32_t fb_addr;
+    uint32_t fb_width;
+    uint32_t fb_bpp;
+    uint32_t fb_depth_addr;
+    uint32_t tex_addr;
+    uint32_t scissor_yhi;
+    bool fb_color_write_pending;
+    bool fb_depth_write_pending;
+
+    /* Secondary worker states are seeded on demand on first multi-threaded
+     * dispatch, and thereafter updated in lockstep with the primary state by
+     * having every worker replay every command in the batch. */
+    bool workers_seeded;
+
 #if SOFTRDP_PROTO_THREADS
     rdp_state rdp_worker1;
     tmem_state tmem_worker1;
@@ -245,9 +260,48 @@ static bool cmdbuf_append(sr_context *ctx, const uint32_t *words, uint32_t count
     return true;
 }
 
-/* Render the accumulated batch: replay it across the worker pool, then reset.
- * Worker 0 renders on the canonical state; secondaries render on re-synced
- * copies. All workers execute every command so their state stays consistent. */
+static inline uint32_t image_bytes_per_pixel(rdp_texture_size size)
+{
+    switch (size) {
+    case RDP_SIZE_4BPP:
+    case RDP_SIZE_8BPP: return 1u;
+    case RDP_SIZE_16BPP: return 2u;
+    case RDP_SIZE_32BPP: return 4u;
+    default: return 0u;
+    }
+}
+
+static void fb_note_draw(sr_context *ctx)
+{
+    ctx->fb_color_write_pending = true;
+    if (ctx->rdp.other_modes.z_compare || ctx->rdp.other_modes.z_update)
+        ctx->fb_depth_write_pending = true;
+}
+
+/* Height of the buffer, not of what has been drawn into it: the scissor is
+ * the region the game declares it draws in, so the target is at least that
+ * tall. Capped so a bogus scissor cannot widen the window arbitrarily. */
+#define SR_FB_MAX_ROWS 512u
+
+static bool tmem_load_needs_flush(const sr_context *ctx)
+{
+    const uint32_t mask = ctx->memory.rdram_size ? ctx->memory.rdram_size - 1u : 0u;
+    uint32_t rows = ctx->scissor_yhi >> 2;
+    if (rows == 0u) rows = 1u;
+    if (rows > SR_FB_MAX_ROWS) rows = SR_FB_MAX_ROWS;
+
+    if (ctx->fb_color_write_pending && ctx->fb_width != 0u && ctx->fb_bpp != 0u) {
+        const uint32_t span = ctx->fb_width * rows * ctx->fb_bpp;
+        if (((ctx->tex_addr - ctx->fb_addr) & mask) < span) return true;
+    }
+    if (ctx->fb_depth_write_pending && ctx->fb_width != 0u) {
+        const uint32_t span = ctx->fb_width * rows * 2u;
+        if (((ctx->tex_addr - ctx->fb_depth_addr) & mask) < span) return true;
+    }
+    return false;
+}
+
+/* Render the accumulated batch: replay it across the worker pool, then reset. */
 static void cmdbuf_flush(sr_context *ctx)
 {
     if (ctx->cmd_buffer_words == 0u) return;
@@ -265,8 +319,13 @@ static void cmdbuf_flush(sr_context *ctx)
     const uint32_t workers = sr_threads_count();
     if (workers > 1u) {
         for (uint32_t i = 1u; i < workers; i++) job.result[i] = SR_OK;
-        ctx->rdp_worker1 = ctx->rdp;
-        ctx->tmem_worker1 = ctx->tmem;
+        /* Seed the replica once. Both workers replay every command of every
+         * batch from the same state, so they stay identical on their own. */
+        if (!ctx->workers_seeded) {
+            ctx->rdp_worker1 = ctx->rdp;
+            ctx->tmem_worker1 = ctx->tmem;
+            ctx->workers_seeded = true;
+        }
         job.rdp[1] = &ctx->rdp_worker1;
         job.tmem[1] = &ctx->tmem_worker1;
         sr_threads_run(replay_run, &job);
@@ -275,12 +334,69 @@ static void cmdbuf_flush(sr_context *ctx)
         for (uint32_t i = 0u; i < workers; i++)
             if (job.result[i] != SR_OK) ctx->debug.last_result = job.result[i];
         ctx->cmd_buffer_words = 0u;
+        ctx->fb_color_write_pending = false;
+        ctx->fb_depth_write_pending = false;
         return;
     }
 #endif
+    ctx->rdp.worker_offset = 0u;
+    ctx->rdp.worker_stride = 1u;
     replay_run(&job, 0u, 1u);
     if (job.result[0] != SR_OK) ctx->debug.last_result = job.result[0];
     ctx->cmd_buffer_words = 0u;
+    ctx->fb_color_write_pending = false;
+    ctx->fb_depth_write_pending = false;
+}
+
+static bool hazard_track(sr_context *ctx, const rdp_command *cmd)
+{
+    switch (cmd->id) {
+    case RDP_CMD_SET_COLOR_IMAGE: {
+        /* Switching render targets is itself a flush point; that is what lets a
+         * single tracked framebuffer suffice, since pending writes then always
+         * belong to the current target. */
+        const uint32_t addr = cmd->decoded.set_color_image.address;
+        const uint32_t width = cmd->decoded.set_color_image.width;
+        const uint32_t bpp = image_bytes_per_pixel(cmd->decoded.set_color_image.size);
+        const bool changed = addr != ctx->fb_addr || width != ctx->fb_width ||
+                             bpp != ctx->fb_bpp;
+        ctx->fb_addr = addr;
+        ctx->fb_width = width;
+        ctx->fb_bpp = bpp;
+        return changed;
+    }
+    case RDP_CMD_SET_TEXTURE_IMAGE:
+        ctx->tex_addr = cmd->decoded.set_texture_image.address;
+        return false;
+    case RDP_CMD_SET_MASK_IMAGE:
+        ctx->fb_depth_addr = cmd->decoded.set_mask_image.address;
+        return false;
+    case RDP_CMD_SET_SCISSOR:
+        ctx->scissor_yhi = cmd->decoded.set_scissor.y1;
+        return false;
+
+    case RDP_CMD_FILL_TRIANGLE:
+    case RDP_CMD_FILL_ZBUFFER_TRIANGLE:
+    case RDP_CMD_TEXTURE_TRIANGLE:
+    case RDP_CMD_TEXTURE_ZBUFFER_TRIANGLE:
+    case RDP_CMD_SHADE_TRIANGLE:
+    case RDP_CMD_SHADE_ZBUFFER_TRIANGLE:
+    case RDP_CMD_SHADE_TEXTURE_TRIANGLE:
+    case RDP_CMD_SHADE_TEXTURE_ZBUFFER_TRIANGLE:
+    case RDP_CMD_TEXTURE_RECTANGLE:
+    case RDP_CMD_TEXTURE_RECTANGLE_FLIP:
+    case RDP_CMD_FILL_RECTANGLE:
+        fb_note_draw(ctx);
+        return false;
+
+    case RDP_CMD_LOAD_TILE:
+    case RDP_CMD_LOAD_BLOCK:
+    case RDP_CMD_LOAD_TLUT:
+        return tmem_load_needs_flush(ctx);
+
+    default:
+        return false;
+    }
 }
 
 static void rdp_state_init(rdp_state *state)
@@ -377,6 +493,7 @@ sr_context *sr_create(const sr_host_interface *host)
     rdp_state_init(&ctx->rdp);
     tmem_init(&ctx->tmem);
     vi_init(&ctx->vi);
+    ctx->scissor_yhi = 480u << 2;  /* matches rdp_state_init's scissor default */
     pipeline_compile_cache_reset();
     return ctx;
 }
@@ -477,6 +594,18 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
         }
 
         const rdp_command_id id = (rdp_command_id)ctx->cmd_id;
+
+        /* Decode a copy purely to inspect it: hazard tracking must see the
+         * command before it is buffered, since the workers only execute it at
+         * flush time. */
+        rdp_command probe;
+        probe.id = id;
+        probe.word_count = (uint8_t)ctx->cmd_word_count;
+        memcpy(probe.words, ctx->cmd_words, ctx->cmd_word_count * sizeof(uint32_t));
+        if (rdp_decode_command(&probe) == SR_OK && hazard_track(ctx, &probe)) {
+            cmdbuf_flush(ctx);
+        }
+
         if (!cmdbuf_append(ctx, ctx->cmd_words, ctx->cmd_word_count)) {
             /* Out of memory: render what we have to bound the buffer, then
              * retry the append. */
