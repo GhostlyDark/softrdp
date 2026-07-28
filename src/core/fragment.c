@@ -155,8 +155,10 @@ sr_result fragment_finish_packet(sr_memory *memory,
         const uint16_t bit = (uint16_t)(1u << lane);
         packet->alpha[lane] = packet->color[3][lane];
         if (!(active & bit)) continue;
+        const uint32_t combiner_alpha = packet->alpha[lane] == 0xffu
+            ? 0x100u : packet->alpha[lane];
         const uint32_t scaled_alpha =
-            ((uint32_t)packet->alpha[lane] * packet->coverage[lane] + 4u) >> 3;
+            (combiner_alpha * packet->coverage[lane] + 4u) >> 3;
         if (state->cvg_times_alpha) {
             packet->coverage[lane] = (uint8_t)((scaled_alpha >> 5) & 0xfu);
             /* With antialiasing disabled the blender gates writes with the

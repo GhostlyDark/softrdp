@@ -36,6 +36,7 @@ struct sr_context {
     uint32_t scissor_yhi;
     bool fb_color_write_pending;
     bool fb_depth_write_pending;
+    bool fb_z_update;
 
     /* Secondary worker states are seeded on demand on first multi-threaded
      * dispatch, and thereafter updated in lockstep with the primary state by
@@ -108,6 +109,9 @@ sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
         memset(&ctx->rdp, 0, sizeof(ctx->rdp));
         memcpy(&ctx->rdp, legacy.rdp, sizeof(legacy.rdp));
         ctx->tmem = legacy.tmem;
+        ctx->fb_z_update = ctx->rdp.other_modes.z_update;
+        ctx->workers_seeded = false;
+        pipeline_compile_cache_reset();
         return SR_OK;
     }
     if (size != sizeof(sr_state_snapshot)) return SR_ERROR_INVALID_ARGUMENT;
@@ -117,6 +121,9 @@ sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
         return SR_ERROR_INVALID_ARGUMENT;
     ctx->rdp = snapshot.rdp;
     ctx->tmem = snapshot.tmem;
+    ctx->fb_z_update = ctx->rdp.other_modes.z_update;
+    ctx->workers_seeded = false;
+    pipeline_compile_cache_reset();
     return SR_OK;
 }
 
@@ -261,7 +268,6 @@ static bool cmdbuf_append(sr_context *ctx, const uint32_t *words, uint32_t count
 static inline uint32_t image_bytes_per_pixel(rdp_texture_size size)
 {
     switch (size) {
-    case RDP_SIZE_4BPP:
     case RDP_SIZE_8BPP: return 1u;
     case RDP_SIZE_16BPP: return 2u;
     case RDP_SIZE_32BPP: return 4u;
@@ -272,8 +278,7 @@ static inline uint32_t image_bytes_per_pixel(rdp_texture_size size)
 static void fb_note_draw(sr_context *ctx)
 {
     ctx->fb_color_write_pending = true;
-    if (ctx->rdp.other_modes.z_compare || ctx->rdp.other_modes.z_update)
-        ctx->fb_depth_write_pending = true;
+    if (ctx->fb_z_update) ctx->fb_depth_write_pending = true;
 }
 
 /* Height of the buffer, not of what has been drawn into it: the scissor is
@@ -402,6 +407,9 @@ static bool hazard_track(sr_context *ctx, const rdp_command *cmd)
         return false;
     case RDP_CMD_SET_SCISSOR:
         ctx->scissor_yhi = cmd->decoded.set_scissor.y1;
+        return false;
+    case RDP_CMD_SET_OTHER_MODES:
+        ctx->fb_z_update = cmd->decoded.set_other_modes.z_update;
         return false;
 
     case RDP_CMD_FILL_TRIANGLE:
