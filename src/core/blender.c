@@ -110,7 +110,23 @@ static rdp_color evaluate_cycle(const rdp_blend_state *s,
         pixel_alpha >= 0xffu)
         return x;
     const uint32_t a = raw_a >> 3;
-    const uint32_t b = (factor_b(c->factor_b, raw_a, memory) >> 3) + 1u;
+    uint32_t raw_b = factor_b(c->factor_b, raw_a, memory) >> 3;
+    /*
+     * Memory alpha as the B factor is the framebuffer-blend case, and the
+     * hardware does not use that factor at full resolution: it forces the low
+     * two bits. The difference is one step, which is invisible in a single draw
+     * and decisive in a fade that blends a buffer with itself repeatedly -- the
+     * result lands one quantization step below the value the hardware reaches
+     * and never converges on it.
+     *
+     * The hardware additionally shifts both factors by amounts derived from the
+     * depth deltas, and masks the A factor to a multiple of four. Neither is
+     * reproduced here: the shift derivation needs the hidden plane this renderer
+     * does not maintain, and feeding it a truncated stored delta is worse than
+     * not shifting at all.
+     */
+    if ((c->factor_b & 3u) == 1u) raw_b |= 3u;
+    const uint32_t b = raw_b + 1u;
     const uint32_t red = (uint32_t)x.r * a + (uint32_t)y.r * b;
     const uint32_t green = (uint32_t)x.g * a + (uint32_t)y.g * b;
     const uint32_t blue = (uint32_t)x.b * a + (uint32_t)y.b * b;
