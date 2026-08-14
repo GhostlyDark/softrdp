@@ -6,7 +6,6 @@
  */
 
 #include <string.h>
-#include <immintrin.h>
 
 #include "pipeline.h"
 #include "framebuffer.h"
@@ -49,73 +48,49 @@ static void perspective_divide_pair_packet(const int32_t *restrict s,
                                            bool *restrict lod_clamp,
                                            uint32_t count)
 {
-    /* S and T share one reciprocal. Process four lanes per AVX2 packet;
-     * the scalar loop below handles the remaining lanes. */
-    uint32_t lane = 0;
-    const __m256d zero = _mm256_setzero_pd();
-    const __m256d one = _mm256_set1_pd(1.0);
-    const __m256d numerator = _mm256_set1_pd(32768.0);
-    const __m256d minimum = _mm256_set1_pd(-65536.0);
-    const __m256d maximum = _mm256_set1_pd(65535.0);
-    const __m256d invalid_value = _mm256_set1_pd(32767.0);
-    for (; lane + 4u <= count; lane += 4u) {
-        const __m128i qs = _mm_srai_epi32(
-            _mm_loadu_si128((const __m128i *)(s + lane)), 16);
-        const __m128i qt = _mm_srai_epi32(
-            _mm_loadu_si128((const __m128i *)(t + lane)), 16);
-        const __m128i qw = _mm_srai_epi32(
-            _mm_loadu_si128((const __m128i *)(w + lane)), 16);
-        const __m256d ws = _mm256_cvtepi32_pd(qw);
-        const __m256d invalid = _mm256_cmp_pd(ws, zero, _CMP_LE_OQ);
-        const __m256d safe_w = _mm256_blendv_pd(ws, one, invalid);
-        const __m256d scale = _mm256_div_pd(numerator, safe_w);
-        const __m256d divided_s = _mm256_mul_pd(_mm256_cvtepi32_pd(qs), scale);
-        const __m256d divided_t = _mm256_mul_pd(_mm256_cvtepi32_pd(qt), scale);
-        const __m256d clamped_s = _mm256_blendv_pd(
-            _mm256_max_pd(minimum, _mm256_min_pd(maximum, divided_s)),
-            invalid_value, invalid);
-        const __m256d clamped_t = _mm256_blendv_pd(
-            _mm256_max_pd(minimum, _mm256_min_pd(maximum, divided_t)),
-            invalid_value, invalid);
-        _mm_storeu_si128((__m128i *)(output_s + lane),
-                         _mm256_cvttpd_epi32(clamped_s));
-        _mm_storeu_si128((__m128i *)(output_t + lane),
-                         _mm256_cvttpd_epi32(clamped_t));
-        if (lod_clamp) {
-            __m256d out_of_range = invalid;
-            out_of_range = _mm256_or_pd(out_of_range,
-                _mm256_cmp_pd(divided_s, minimum, _CMP_LT_OQ));
-            out_of_range = _mm256_or_pd(out_of_range,
-                _mm256_cmp_pd(divided_s, maximum, _CMP_GT_OQ));
-            out_of_range = _mm256_or_pd(out_of_range,
-                _mm256_cmp_pd(divided_t, minimum, _CMP_LT_OQ));
-            out_of_range = _mm256_or_pd(out_of_range,
-                _mm256_cmp_pd(divided_t, maximum, _CMP_GT_OQ));
-            const uint32_t mask = (uint32_t)_mm256_movemask_pd(out_of_range);
-            for (uint32_t offset = 0; offset < 4u; offset++)
-                if (mask & (1u << offset)) lod_clamp[lane + offset] = true;
+    /* S and T share one reciprocal. The body is branch-free so the compiler
+     * vectorizes the lane loop itself; the null check on lod_clamp is hoisted
+     * out because a branch inside the loop would block that. */
+    if (lod_clamp) {
+        for (uint32_t lane = 0; lane < count; lane++) {
+            /* The texture-coordinate divider consumes the signed upper 16 bits
+             * of the interpolants, not the complete 16.16 accumulator values. */
+            const int32_t quantized_s = (int16_t)((uint32_t)s[lane] >> 16);
+            const int32_t quantized_t = (int16_t)((uint32_t)t[lane] >> 16);
+            const int32_t quantized_w = (int16_t)((uint32_t)w[lane] >> 16);
+            const bool invalid = quantized_w <= 0;
+            const double scale = 32768.0 / (double)(invalid ? 1 : quantized_w);
+            const double divided_s = (double)quantized_s * scale;
+            const double divided_t = (double)quantized_t * scale;
+            const bool out_of_range = invalid ||
+                divided_s < -65536.0 || divided_s > 65535.0 ||
+                divided_t < -65536.0 || divided_t > 65535.0;
+            output_s[lane] = invalid ? 0x7fff :
+                             divided_s < -65536.0 ? -65536 :
+                             divided_s > 65535.0 ? 65535 : (int32_t)divided_s;
+            output_t[lane] = invalid ? 0x7fff :
+                             divided_t < -65536.0 ? -65536 :
+                             divided_t > 65535.0 ? 65535 : (int32_t)divided_t;
+            /* Accumulating rather than assigning: callers pass one flag array
+             * across several divides and expect a set flag to survive. */
+            lod_clamp[lane] = lod_clamp[lane] || out_of_range;
         }
+        return;
     }
-    for (; lane < count; lane++) {
-        /* The texture-coordinate divider consumes the signed upper 16 bits
-         * of the interpolants, not the complete 16.16 accumulator values. */
+
+    for (uint32_t lane = 0; lane < count; lane++) {
         const int32_t quantized_s = (int16_t)((uint32_t)s[lane] >> 16);
         const int32_t quantized_t = (int16_t)((uint32_t)t[lane] >> 16);
         const int32_t quantized_w = (int16_t)((uint32_t)w[lane] >> 16);
-        if (quantized_w <= 0) {
-            output_s[lane] = output_t[lane] = 0x7fff;
-            if (lod_clamp) lod_clamp[lane] = true;
-            continue;
-        }
-        const double scale = 32768.0 / (double)quantized_w;
+        const bool invalid = quantized_w <= 0;
+        const double scale = 32768.0 / (double)(invalid ? 1 : quantized_w);
         const double divided_s = (double)quantized_s * scale;
         const double divided_t = (double)quantized_t * scale;
-        if (lod_clamp && (divided_s < -65536.0 || divided_s > 65535.0 ||
-                          divided_t < -65536.0 || divided_t > 65535.0))
-            lod_clamp[lane] = true;
-        output_s[lane] = divided_s < -65536.0 ? -65536 :
+        output_s[lane] = invalid ? 0x7fff :
+                         divided_s < -65536.0 ? -65536 :
                          divided_s > 65535.0 ? 65535 : (int32_t)divided_s;
-        output_t[lane] = divided_t < -65536.0 ? -65536 :
+        output_t[lane] = invalid ? 0x7fff :
+                         divided_t < -65536.0 ? -65536 :
                          divided_t > 65535.0 ? 65535 : (int32_t)divided_t;
     }
 }
