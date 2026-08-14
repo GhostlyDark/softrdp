@@ -275,10 +275,15 @@ static inline __m256i simd_load_source(uint32_t source,
         ? &packet->texel1[component][offset] : &packet->texel0[component][offset]);
     case RDP_COMBINER_TEXEL0_ALPHA: return load_extend_8(second_cycle
         ? &packet->texel1[3][offset] : &packet->texel0[3][offset]);
+    /* In cycle 1 this is the next pixel's tile-0 sample, which is the adjacent
+     * lane: same load, one element over. state->next_texel is 0 whenever cycle
+     * 1 does not reference TEXEL1, so unaffected primitives are unchanged. */
     case RDP_COMBINER_TEXEL1_RGB: return load_extend_8(second_cycle
-        ? &packet->texel0[component][offset] : &packet->texel1[component][offset]);
+        ? &packet->texel0[component][offset + state->next_texel]
+        : &packet->texel1[component][offset]);
     case RDP_COMBINER_TEXEL1_ALPHA: return load_extend_8(second_cycle
-        ? &packet->texel0[3][offset] : &packet->texel1[3][offset]);
+        ? &packet->texel0[3][offset + state->next_texel]
+        : &packet->texel1[3][offset]);
     case RDP_COMBINER_SHADE_RGB: return load_extend_8(&packet->shade[component][offset]);
     case RDP_COMBINER_SHADE_ALPHA: return load_extend_8(&packet->shade[3][offset]);
     case RDP_COMBINER_PRIMITIVE_RGB: {
@@ -404,6 +409,26 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
         }
         chunks++;
     }
+
+    /*
+     * The cycle-1 TEXEL1 read reaches one lane past its own pixel, so lane
+     * `count` has to hold something defined. The successor of the packet's last
+     * pixel belongs to the next packet and is not sampled here; repeating the
+     * last lane leaves that single pixel on the same-pixel value it already had
+     * rather than introducing a new error, and costs one copy per packet
+     * instead of an extra texture fetch. Correcting it needs the successor
+     * sampled -- see the note in pipeline.c.
+     */
+    if (state->next_texel && count) {
+        /* The shifted vector load covering the last chunk reaches this index. */
+        const uint32_t highest = chunks << 3;
+        for (uint32_t component = 0; component < 4u; component++) {
+            packet->texel0[component][count] = packet->texel0[component][count - 1u];
+            for (uint32_t lane = count + 1u; lane <= highest; lane++)
+                packet->texel0[component][lane] = 0u;
+        }
+    }
+
     uint16_t combined[4][RDP_PACKET_LANES] = {{0}};
     
     for (uint32_t chunk = 0; chunk < chunks; chunk++) {
@@ -463,9 +488,10 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
             inputs.texel0 = (rdp_color){
                 (uint8_t)packet->texel1[0][lane], (uint8_t)packet->texel1[1][lane],
                 (uint8_t)packet->texel1[2][lane], (uint8_t)packet->texel1[3][lane] };
+            const uint32_t next = lane + state->next_texel;
             inputs.texel1 = (rdp_color){
-                (uint8_t)packet->texel0[0][lane], (uint8_t)packet->texel0[1][lane],
-                (uint8_t)packet->texel0[2][lane], (uint8_t)packet->texel0[3][lane] };
+                (uint8_t)packet->texel0[0][next], (uint8_t)packet->texel0[1][next],
+                (uint8_t)packet->texel0[2][next], (uint8_t)packet->texel0[3][next] };
         }
         evaluate_cycle(&state->program.cycle[1], &inputs, &combined_value);
         const rdp_color output = { clamp_9(combined_value.r), clamp_9(combined_value.g),

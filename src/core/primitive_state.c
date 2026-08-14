@@ -198,6 +198,18 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
         ? ((cycle0_inputs & RDP_COMBINER_INPUT_TEXEL1) != 0u ||
            (cycle1_inputs & RDP_COMBINER_INPUT_TEXEL0) != 0u)
         : (cycle1_inputs & RDP_COMBINER_INPUT_TEXEL1) != 0u;
+    /*
+     * Cycle 1 of the two-cycle combiner does not read TEXEL1 from this pixel.
+     * The hardware pipeline shifts the texel registers before evaluating it:
+     * TEXEL0 takes the physical tile-1 sample of this pixel (modelled above)
+     * and TEXEL1 takes the physical tile-0 sample of the NEXT pixel. Because
+     * the packet stores texels pixel-minor, "next pixel" is one lane along and
+     * costs the same unaligned load, so this only needs a flag to select the
+     * index. It is deliberately not set for one-cycle mode, where the same
+     * shift exists but is a serial recurrence rather than a lane offset.
+     */
+    primitive->color.next_texel = primitive->color.two_cycle &&
+        (cycle1_inputs & RDP_COMBINER_INPUT_TEXEL1) != 0u;
     primitive->color.needs_shade = (active_combiner_inputs & RDP_COMBINER_INPUT_SHADE) != 0;
     primitive->color.needs_lod_fraction =
         (active_combiner_inputs & RDP_COMBINER_INPUT_LOD_FRACTION) != 0;

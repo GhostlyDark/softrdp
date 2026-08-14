@@ -195,7 +195,7 @@ static rdp_lod_result resolve_lod(const rdp_primitive_state *primitive,
     return (rdp_lod_result){ fraction, tile0, tile1 };
 }
 
-static void store_texel(uint16_t destination[4][RDP_PACKET_LANES],
+static void store_texel(uint16_t destination[4][RDP_TEXEL_LANES],
                         uint32_t lane, rdp_color texel)
 {
     destination[0][lane] = texel.r;
@@ -241,6 +241,24 @@ static inline bool sampler_batchable_compact(const rdp_texture_sample_state *s)
             sc == RDP_SAMPLER_I8_BILERP || sc == RDP_SAMPLER_IA8_BILERP);
 }
 
+/*
+ * Whether the tile-1 sample has to be taken at all, or already exists as the
+ * tile-0 sample. In one-cycle mode primitive_state leaves texture_cycle1 a byte
+ * copy of texture -- it is only recompiled for the two-cycle tile pair -- so
+ * sampling it returns the value texel0 already holds, and the fetch is pure
+ * duplicate work. The LOD path is the exception: it selects tile1 independently
+ * of tile0, so the two samples genuinely differ.
+ */
+static inline bool needs_separate_texel1(const rdp_primitive_state *primitive,
+                                         bool uses_lod)
+{
+    const rdp_color_pipeline_state *color = &primitive->color;
+    if (!color->needs_texel1) return false;
+    /* Without a tile-0 sample there is nothing to copy from. */
+    if (!color->needs_texel0) return true;
+    return color->two_cycle || (uses_lod && primitive->texture_lod);
+}
+
 static SR_ALWAYS_INLINE bool sample_compiled_texture(const tmem_state *tmem,
                                            const rdp_texture_sample_state *sample,
                                            int32_t s, int32_t t,
@@ -272,14 +290,19 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
      * packet through the batched, invariant-hoisted sampler. */
     if (sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
         if (!uses_lod && color->needs_texel0) {
+            const uint16_t sample_mask =
+                texel0_sample_mask(primitive, block->active_mask, count);
             rdp_color texels[RDP_PACKET_LANES];
             const uint16_t ok = tmem_sample_rgba16_bilerp_block(
                 tmem, &primitive->texture, block->sample_s, block->sample_t,
-                block->active_mask, count, texels);
-            /* Batch the second-cycle texel too when it is a compact format. */
+                sample_mask, count, texels);
+            /* Batch the second-cycle texel too when it is a compact format.
+             * Only active lanes need it: texel1 is read by its own lane and
+             * never by a neighbour, so successor-only lanes can skip it. */
             rdp_color texels1[RDP_PACKET_LANES];
             uint16_t ok1_mask = 0;
-            const bool texel1_batched = color->needs_texel1 &&
+            const bool sample_texel1 = needs_separate_texel1(primitive, false);
+            const bool texel1_batched = sample_texel1 &&
                 sampler_batchable_compact(&primitive->texture_cycle1);
             if (texel1_batched)
                 ok1_mask = tmem_sample_compact_bilerp_block(
@@ -287,10 +310,11 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
                     block->sample_t, block->active_mask, count, texels1);
             for (uint32_t lane = 0; lane < count; lane++) {
                 const uint16_t bit = (uint16_t)(1u << lane);
-                if (!(block->active_mask & bit)) continue;
+                if (!(sample_mask & bit)) continue;
+                const bool active = (block->active_mask & bit) != 0u;
                 rdp_color texel1;
                 bool ok1 = true;
-                if (color->needs_texel1) {
+                if (sample_texel1 && active) {
                     if (texel1_batched) ok1 = (ok1_mask & bit) != 0u;
                     else ok1 = tmem_sample_color_fixed5(tmem,
                         &primitive->texture_cycle1, block->sample_s[lane],
@@ -299,7 +323,8 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
                 }
                 if ((ok & bit) && ok1) {
                     store_texel(block->texel0, lane, texels[lane]);
-                    if (color->needs_texel1)
+                    if (!active) continue;
+                    if (sample_texel1)
                         store_texel(block->texel1, lane, texel1);
                     else
                         store_texel(block->texel1, lane, texels[lane]);
@@ -310,9 +335,13 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
             return;
         }
     }
+    const bool sample_texel1 = needs_separate_texel1(primitive, uses_lod);
+    const uint16_t sample_mask =
+        texel0_sample_mask(primitive, block->active_mask, count);
     for (uint32_t lane = 0; lane < count; lane++) {
         const uint16_t bit = (uint16_t)(1u << lane);
-        if (!(block->active_mask & bit)) continue;
+        if (!(sample_mask & bit)) continue;
+        const bool active = (block->active_mask & bit) != 0u;
         const int32_t s = block->sample_s[lane], t = block->sample_t[lane];
         const rdp_texture_sample_state *texture0 = &primitive->texture;
         const rdp_texture_sample_state *texture1 = &primitive->texture_cycle1;
@@ -337,14 +366,17 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
         rdp_color texel0, texel1;
         const bool ok0 = !color->needs_texel0 ||
             sample_compiled_texture(tmem, texture0, s, t, &texel0, sampler);
-        const bool ok1 = !color->needs_texel1 ||
+        const bool ok1 = !sample_texel1 || !active ||
             tmem_sample_color_fixed5(tmem, texture1, s, t, &texel1);
         if (ok0 && ok1) {
             if (color->needs_texel0) store_texel(block->texel0, lane, texel0);
-            if (color->needs_texel1) store_texel(block->texel1, lane, texel1);
-            if (!color->needs_texel1 && color->needs_texel0)
+            /* A successor-only lane exists solely to give its predecessor a
+             * tile-0 sample to read; nothing consumes its texel1. */
+            if (!active) continue;
+            if (sample_texel1) store_texel(block->texel1, lane, texel1);
+            if (!sample_texel1 && color->needs_texel0)
                 store_texel(block->texel1, lane, texel0);
-            if (!color->needs_texel0 && color->needs_texel1)
+            if (!color->needs_texel0 && sample_texel1)
                 store_texel(block->texel0, lane, texel1);
         } else {
             store_unsampled_texels(block, lane, color);
@@ -903,14 +935,20 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                         t_arr[lane] = rectangle_sample_coord(work->t_fixed,
                             work->dtdx_fixed, offset + lane, work->texture_coord_shift);
                     }
+                    const uint16_t sample_mask =
+                        texel0_sample_mask(primitive, live_mask, count);
                     rdp_color texels[RDP_PACKET_LANES];
                     const uint16_t ok = tmem_sample_rgba16_bilerp_block(
                         primitive->tmem, &primitive->texture, s_arr, t_arr,
-                        live_mask, count, texels);
-                    /* Batch the second-cycle texel too when it is compact. */
+                        sample_mask, count, texels);
+                    /* Batch the second-cycle texel too when it is compact.
+                     * Only live lanes need it -- texel1 is never read by a
+                     * neighbour. */
                     rdp_color texels1[RDP_PACKET_LANES];
                     uint16_t ok1_mask = 0;
-                    const bool texel1_batched = color->needs_texel1 &&
+                    const bool sample_texel1 =
+                        needs_separate_texel1(primitive, false);
+                    const bool texel1_batched = sample_texel1 &&
                         sampler_batchable_compact(&primitive->texture_cycle1);
                     if (texel1_batched)
                         ok1_mask = tmem_sample_compact_bilerp_block(
@@ -918,13 +956,14 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                             t_arr, live_mask, count, texels1);
                     for (uint32_t lane = 0; lane < count; lane++) {
                         const uint16_t bit = (uint16_t)(1u << lane);
-                        if (!(live_mask & bit)) continue;
+                        if (!(sample_mask & bit)) continue;
                         if (!(ok & bit)) {
                             store_unsampled_texels(&packet, lane, color);
                             continue;
                         }
+                        const bool live = (live_mask & bit) != 0u;
                         rdp_color texel1;
-                        if (color->needs_texel1) {
+                        if (sample_texel1 && live) {
                             bool ok1;
                             if (texel1_batched) ok1 = (ok1_mask & bit) != 0u;
                             else ok1 = tmem_sample_color_fixed5(primitive->tmem,
@@ -937,7 +976,8 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                             if (texel1_batched) texel1 = texels1[lane];
                         }
                         store_texel(packet.texel0, lane, texels[lane]);
-                        if (color->needs_texel1)
+                        if (!live) continue;
+                        if (sample_texel1)
                             store_texel(packet.texel1, lane, texel1);
                         else
                             store_texel(packet.texel1, lane, texels[lane]);
@@ -945,10 +985,14 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     sampled = true;
                 }
             }
-            if (!sampled)
+            if (!sampled) {
+            const bool sample_texel1 = needs_separate_texel1(primitive, false);
+            const uint16_t sample_mask =
+                texel0_sample_mask(primitive, live_mask, count);
             for (uint32_t lane = 0; lane < count; lane++) {
                 const uint16_t bit = (uint16_t)(1u << lane);
-                if (!(live_mask & bit)) continue;
+                if (!(sample_mask & bit)) continue;
+                const bool live = (live_mask & bit) != 0u;
                 const int32_t s = rectangle_sample_coord(work->s_fixed,
                     work->dsdx_fixed, offset + lane, work->texture_coord_shift);
                 const int32_t t = rectangle_sample_coord(work->t_fixed,
@@ -957,7 +1001,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                 const bool ok0 = !color->needs_texel0 ||
                     sample_compiled_texture(primitive->tmem,
                                              &primitive->texture, s, t, &texel0, sampler);
-                const bool ok1 = !color->needs_texel1 ||
+                const bool ok1 = !sample_texel1 || !live ||
                     tmem_sample_color_fixed5(primitive->tmem, &primitive->texture_cycle1,
                                              s, t, &texel1);
                 if (!ok0 || !ok1) {
@@ -965,11 +1009,15 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     continue;
                 }
                 if (color->needs_texel0) store_texel(packet.texel0, lane, texel0);
-                if (color->needs_texel1) store_texel(packet.texel1, lane, texel1);
-                if (!color->needs_texel1 && color->needs_texel0)
+                /* A successor-only lane exists solely to give its predecessor a
+                 * tile-0 sample to read; nothing consumes its texel1. */
+                if (!live) continue;
+                if (sample_texel1) store_texel(packet.texel1, lane, texel1);
+                if (!sample_texel1 && color->needs_texel0)
                     store_texel(packet.texel1, lane, texel0);
-                if (!color->needs_texel0 && color->needs_texel1)
+                if (!color->needs_texel0 && sample_texel1)
                     store_texel(packet.texel0, lane, texel1);
+            }
             }
         }
         if (live_mask == 0u) continue;

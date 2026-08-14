@@ -22,6 +22,12 @@ typedef struct rdp_combiner_inputs {
 
 #define RDP_PACKET_LANES 16u
 
+/* Texel rows carry eight lanes of tail padding. The two-cycle combiner reads
+ * TEXEL1 one lane past its own pixel, so the vector load covering the last
+ * chunk reaches index RDP_PACKET_LANES; the padding keeps that inside the row
+ * instead of spilling into the next component. */
+#define RDP_TEXEL_LANES (RDP_PACKET_LANES + 8u)
+
 typedef struct rdp_fragment_block {
     uint32_t count;
     uint16_t active_mask;
@@ -45,8 +51,10 @@ typedef struct rdp_fragment_block {
     int32_t sample_s[RDP_PACKET_LANES];
     int32_t sample_t[RDP_PACKET_LANES];
     uint16_t shade[4][RDP_PACKET_LANES];
-    uint16_t texel0[4][RDP_PACKET_LANES];
-    uint16_t texel1[4][RDP_PACKET_LANES];
+    uint16_t texel0[4][RDP_TEXEL_LANES];
+    /* Same row length as texel0 so both share one store helper; only texel0 is
+     * read past its own lane. */
+    uint16_t texel1[4][RDP_TEXEL_LANES];
     uint16_t color[4][RDP_PACKET_LANES];
     uint16_t lod_fraction[RDP_PACKET_LANES];
     /* The raw per-pixel hash, filled once when anything needs it. The combiner

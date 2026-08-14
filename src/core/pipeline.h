@@ -122,6 +122,34 @@ struct rdp_primitive_state {
     rdp_texture_sample_state lod_textures_cycle1[8];
 };
 
+/*
+ * The lanes whose tile-0 sample has to exist.
+ *
+ * With next_texel the cycle-1 combiner reads the FOLLOWING lane's tile-0
+ * sample, so every active lane's successor must be sampled even when the depth
+ * test or coverage already rejected it -- otherwise the read lands on a slot the
+ * sampling loops skipped and never wrote. TMEM sampling is a pure read with no
+ * side effects, so sampling a rejected lane is safe; it only costs the fetch.
+ *
+ * The successors are ordinary lanes of the same batched call, so this widens a
+ * mask rather than adding work per lane: a packet whose active lanes are
+ * contiguous adds at most one. The successor of the LAST lane lies outside the
+ * packet and is not covered here -- the combiner repeats the final lane, which
+ * leaves that one pixel on the pre-existing same-pixel value.
+ *
+ * Without next_texel this is exactly the active set and nothing extra is
+ * sampled. Note next_texel implies needs_texel0: it is only set when cycle 1
+ * references TEXEL1, which is also what makes needs_texel0 true.
+ */
+static inline uint16_t texel0_sample_mask(const rdp_primitive_state *primitive,
+                                          uint16_t active, uint32_t count)
+{
+    if (!primitive->color.next_texel) return active;
+    const uint16_t present = count >= RDP_PACKET_LANES
+        ? 0xffffu : (uint16_t)((1u << count) - 1u);
+    return (uint16_t)((active | (uint16_t)(active << 1)) & present);
+}
+
 pipeline_outputs pipeline_combine_pixel(const rdp_color_pipeline_state *state, const pipeline_inputs *inputs);
 
 void pipeline_compile_framebuffer(rdp_framebuffer_state *framebuffer,

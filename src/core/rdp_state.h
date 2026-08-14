@@ -286,6 +286,10 @@ typedef struct rdp_color_pipeline_state {
     uint8_t primitive_lod_fraction;
     bool needs_texel0;
     bool needs_texel1;
+    /* Cycle 1 of the two-cycle combiner takes TEXEL1 from the next pixel's
+     * tile-0 sample rather than this pixel's. Set only when cycle 1 actually
+     * references TEXEL1, so every other primitive keeps the old lane index. */
+    bool next_texel;
     bool needs_shade;
     bool needs_lod_fraction;
     /* Covers every consumer of the per-pixel hash, not just the combiner input:
