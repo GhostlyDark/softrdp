@@ -211,27 +211,36 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
     int max_edge = -0x3fffffff;
     int full_x0 = -0x3fffffff;
     int full_x1 = 0x3fffffff;
-    uint8_t valid_rows = 0u;
 
     *span = (raster_span){ .y = y };
     for (int row = 0; row < 4; row++) {
         const int64_t y_sub = (int64_t)y * 4 + row;
-        if (y_sub < setup->yh || y_sub >= setup->yl ||
-            y_sub < scissor_y0 || y_sub >= scissor_y1) {
-            continue;
+        int32_t left = RASTER_COVERAGE_NEVER_LEFT;
+        int32_t right = RASTER_COVERAGE_NEVER_RIGHT;
+
+        if (y_sub >= setup->yh && y_sub < setup->yl &&
+            y_sub >= scissor_y0 && y_sub < scissor_y1) {
+            const int64_t xh = cursor->major[row];
+            const int64_t xl = y_sub < setup->ym
+                ? cursor->upper[row] : cursor->lower[row];
+
+            const int32_t edge_l = clamp_edge_x(setup->flip ? xh : xl, scissor_x0, scissor_x1);
+            const int32_t edge_r = clamp_edge_x(setup->flip ? xl : xh, scissor_x0, scissor_x1);
+            /* A degenerate row is left as the empty interval, exactly like a row
+             * outside the y range -- both mean "contributes no samples". */
+            if (edge_l < edge_r) {
+                left = edge_l;
+                right = edge_r;
+            }
         }
-
-        const int64_t xh = cursor->major[row];
-        const int64_t xl = y_sub < setup->ym
-            ? cursor->upper[row] : cursor->lower[row];
-
-        const int32_t left = clamp_edge_x(setup->flip ? xh : xl, scissor_x0, scissor_x1);
-        const int32_t right = clamp_edge_x(setup->flip ? xl : xh, scissor_x0, scissor_x1);
-        if (left >= right) continue;
 
         span->coverage.left[row] = left;
         span->coverage.right[row] = right;
-        valid_rows |= (uint8_t)(1u << row);
+
+        /* The empty interval is the identity for all four reductions below, so
+         * untouched rows fall out on their own: they cannot narrow the span
+         * extent, and they drive the fully covered range empty, which is what
+         * the old valid_rows != 0x0f case used to force by hand. */
         if (left < min_edge) min_edge = left;
         if (right > max_edge) max_edge = right;
 
@@ -243,17 +252,11 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
         if (row_full_x1 < full_x1) full_x1 = row_full_x1;
     }
 
-    if (!valid_rows) return false;
-    span->coverage.valid_rows = valid_rows;
+    if (min_edge > max_edge) return false;
+    span->coverage.full_x0 = full_x0;
+    span->coverage.full_x1 = full_x1;
     span->x0 = fixed_floor_div(min_edge, 65536);
     span->x1 = fixed_floor_div(max_edge, 65536);
-    if (valid_rows == 0x0fu) {
-        span->coverage.full_x0 = full_x0;
-        span->coverage.full_x1 = full_x1;
-    } else {
-        span->coverage.full_x0 = 1;
-        span->coverage.full_x1 = 0;
-    }
     return span->x0 <= span->x1;
 }
 
@@ -292,9 +295,15 @@ static bool fill_triangle_span_for_y(const raster_triangle_setup *setup,
     if (y < min_y || y > max_y) return false;
     if (span->x0 < min_x) span->x0 = min_x;
     if (span->x1 > max_x) span->x1 = max_x;
+    /* Fill mode covers every pixel of the span, so the fully covered range spans
+     * it end to end and the per-sample edges are never consulted. They still get
+     * the empty interval so the structure carries no accidental coverage. */
     span->coverage.full_x0 = span->x0;
     span->coverage.full_x1 = span->x1;
-    span->coverage.valid_rows = 0x0fu;
+    for (int row = 0; row < 4; row++) {
+        span->coverage.left[row] = RASTER_COVERAGE_NEVER_LEFT;
+        span->coverage.right[row] = RASTER_COVERAGE_NEVER_RIGHT;
+    }
     return span->x0 <= span->x1;
 }
 
@@ -420,6 +429,80 @@ sr_result raster_submit_triangle(sr_memory *memory,
     return SR_OK;
 }
 
+/*
+ * Rectangle edge coverage.
+ *
+ * A rectangle is the degenerate triangle whose two edges are vertical, so its
+ * sub-pixel span is identical on every scanline. That is built once per
+ * rectangle; per scanline only the set of live sub-rows can change, and only on
+ * the first and last one.
+ */
+typedef struct raster_rect_coverage {
+    raster_coverage_span all_rows;
+    uint32_t y_top;     /* quarter scanlines, inclusive */
+    uint32_t y_bottom;  /* quarter scanlines, exclusive */
+} raster_rect_coverage;
+
+static void rectangle_coverage_setup(raster_rect_coverage *out,
+                                     const rdp_state *state,
+                                     const rdp_rect_cmd *cmd)
+{
+    static const int sample_min[4] = { 0, 2, 0, 2 };
+    static const int sample_max[4] = { 4, 6, 4, 6 };
+
+    /* Quarter pixels to 16.16 */
+    const int32_t scissor_x0 = (int32_t)state->scissor_x0 << 14;
+    const int32_t scissor_x1 = (int32_t)state->scissor_x1 << 14;
+    const int32_t left = clamp_edge_x((int64_t)cmd->xh << 14, scissor_x0, scissor_x1);
+    const int32_t right = clamp_edge_x((int64_t)cmd->xl << 14, scissor_x0, scissor_x1);
+    const bool empty = left >= right;
+
+    out->y_top = cmd->yh > state->scissor_y0 ? cmd->yh : state->scissor_y0;
+    out->y_bottom = cmd->yl < state->scissor_y1 ? cmd->yl : state->scissor_y1;
+
+    int full_x0 = -0x3fffffff;
+    int full_x1 = 0x3fffffff;
+    for (int row = 0; row < 4; row++) {
+        out->all_rows.left[row] = empty ? RASTER_COVERAGE_NEVER_LEFT : left;
+        out->all_rows.right[row] = empty ? RASTER_COVERAGE_NEVER_RIGHT : right;
+        const int row_full_x0 = fixed_ceil_div(
+            (int64_t)out->all_rows.left[row] - (int64_t)sample_min[row] * 8192, 65536);
+        const int row_full_x1 = fixed_floor_div(
+            (int64_t)out->all_rows.right[row] - 1 - (int64_t)sample_max[row] * 8192, 65536);
+        if (row_full_x0 > full_x0) full_x0 = row_full_x0;
+        if (row_full_x1 < full_x1) full_x1 = row_full_x1;
+    }
+    out->all_rows.full_x0 = full_x0;
+    out->all_rows.full_x1 = full_x1;
+}
+
+static void rectangle_coverage_for_y(raster_coverage_span *coverage,
+                                     const raster_rect_coverage *source,
+                                     uint32_t y)
+{
+    *coverage = source->all_rows;
+
+    const uint32_t y_sub = y * 4u;
+    /* Interior scanlines are the overwhelming majority and reuse the prebuilt
+     * span untouched, which keeps the fully covered range intact so their
+     * packets never reach the per-sample evaluation at all. */
+    if (y_sub >= source->y_top && y_sub + 4u <= source->y_bottom) {
+        return;
+    }
+
+    for (uint32_t row = 0; row < 4u; row++) {
+        const uint32_t sub = y_sub + row;
+        if (sub < source->y_top || sub >= source->y_bottom) {
+            coverage->left[row] = RASTER_COVERAGE_NEVER_LEFT;
+            coverage->right[row] = RASTER_COVERAGE_NEVER_RIGHT;
+        }
+    }
+    /* Dropping sub-rows lowers coverage across the whole scanline, interior
+     * included, so the fully covered shortcut has to go. */
+    coverage->full_x0 = 1;
+    coverage->full_x1 = 0;
+}
+
 static sr_result submit_texture_rectangle(sr_memory *memory,
                                           tmem_state *tmem,
                                           const rdp_state *state,
@@ -464,6 +547,17 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
     rdp_primitive_state primitive;
     pipeline_compile_rectangle(&primitive, state, tmem, tile_index);
 
+    /* Only one- and two-cycle rectangles carry edge coverage. Copy and fill
+     * snap to whole samples on the hardware, and leaving the span untouched
+     * makes pipeline_setup_rectangle_span's "everything is covered" default
+     * stand. */
+    const bool edge_coverage = state->other_modes.cycle_type == RDP_CYCLE_1 ||
+                               state->other_modes.cycle_type == RDP_CYCLE_2;
+    raster_rect_coverage rect_coverage;
+    if (edge_coverage) {
+        rectangle_coverage_setup(&rect_coverage, state, rect_cmd);
+    }
+
     /* Render only this worker's scanlines; otherwise every worker would render
      * the whole rectangle and blended rectangles would be composited twice. */
     const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
@@ -487,6 +581,9 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
                                       dsdx,
                                       dtdx,
                                       &work);
+        if (edge_coverage) {
+            rectangle_coverage_for_y(&work.coverage, &rect_coverage, y);
+        }
         work.texture_coord_shift = 5u;
         sr_result result = pipeline_render_span(memory, &primitive, &work);
         if (result != SR_OK) {
@@ -530,6 +627,8 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
         state->other_modes.cycle_type != RDP_CYCLE_COPY) {
         rdp_primitive_state primitive;
         pipeline_compile_color_rectangle(&primitive, state, tmem);
+        raster_rect_coverage rect_coverage;
+        rectangle_coverage_setup(&rect_coverage, state, &cmd->decoded.rect);
         const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
         const uint32_t offset = state->worker_offset;
         for (uint32_t y = rect.y0; y <= rect.y1; y++) {
@@ -539,6 +638,7 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
             rdp_span_work work;
             pipeline_setup_rectangle_span((int)rect.x0, (int)rect.x1, (int)y,
                                           0, 0, 0, 0, &work);
+            rectangle_coverage_for_y(&work.coverage, &rect_coverage, y);
             const sr_result result = pipeline_render_span(memory, &primitive, &work);
             if (result != SR_OK) return result;
         }

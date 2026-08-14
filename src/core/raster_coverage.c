@@ -25,18 +25,22 @@ raster_coverage raster_coverage_evaluate(const raster_coverage_span *span, int x
     }
 
     /* A staggered 8-sample grid. Coordinates are eighth-pixels;
-     * only boundary pixels execute this loop. */
+     * only boundary pixels execute this loop. Untouched sub-rows carry an empty
+     * interval (see raster_coverage.h), so no row test is needed here and the
+     * eight sample decisions stay branch-free. */
     static const int8_t sample_x[4][2] = {
         { 0, 4 }, { 2, 6 }, { 0, 4 }, { 2, 6 }
     };
     const int32_t pixel_base = x << 16;
     uint8_t mask = 0u;
     for (uint32_t row = 0; row < 4u; row++) {
-        if (!(span->valid_rows & (1u << row))) continue;
+        const int32_t left = span->left[row];
+        const int32_t right = span->right[row];
         for (uint32_t sample = 0; sample < 2u; sample++) {
             const int32_t position = pixel_base + (int32_t)sample_x[row][sample] * 8192;
-            if (position >= span->left[row] && position < span->right[row])
-                mask |= (uint8_t)(1u << (row * 2u + sample));
+            const uint32_t covered = (uint32_t)(position >= left) &
+                                     (uint32_t)(position < right);
+            mask |= (uint8_t)(covered << (row * 2u + sample));
         }
     }
     result.mask = mask;

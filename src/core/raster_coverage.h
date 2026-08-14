@@ -4,12 +4,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/*
+ * A sub-row that the primitive does not touch is encoded as an empty interval
+ * rather than flagged in a separate mask: no sample position can satisfy
+ * `pos >= NEVER_LEFT && pos < NEVER_RIGHT`. That keeps the evaluation loop free
+ * of control flow, and the two values are the identity elements of the min/max
+ * that derive the span extent, so span setup needs no special case either.
+ */
+#define RASTER_COVERAGE_NEVER_LEFT  INT32_MAX
+#define RASTER_COVERAGE_NEVER_RIGHT INT32_MIN
+
 typedef struct raster_coverage_span {
     int32_t left[4];
     int32_t right[4];
     int full_x0;
     int full_x1;
-    uint8_t valid_rows;
 } raster_coverage_span;
 
 /*

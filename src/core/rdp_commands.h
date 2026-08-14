@@ -133,7 +133,11 @@ typedef rdp_combiner_program rdp_set_combine_cmd;
 
 typedef struct rdp_rect_cmd {
     uint32_t x0, y0, x1, y1;
+    /* Raw 10.2 edges. x0/y0/x1/y1 above are the whole-pixel extent the span
+     * loops walk; these keep the quarter-pixel fraction that edge coverage
+     * needs. xl/yl are the exclusive far edges, xh/yh the inclusive near ones. */
     uint16_t xl, yl;
+    uint16_t xh, yh;
     uint8_t tile_index;
     int32_t s0, t0, dsdx, dtdy;
     bool flip;

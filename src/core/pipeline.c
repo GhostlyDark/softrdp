@@ -830,9 +830,25 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
         packet.depth_farther_mask = 0xffffu;
         uint16_t live_mask = count == RDP_PACKET_LANES ? 0xffffu
             : (uint16_t)((1u << count) - 1u);
+        /* Interior packets sit entirely inside the fully covered range and skip
+         * the per-sample evaluation, exactly as the triangle path does. For a
+         * rectangle that is every packet except the two holding an edge. */
+        const int packet_x0 = work->x_begin + (int)offset;
+        const bool full_packet = packet_x0 >= work->coverage.full_x0 &&
+            packet_x0 + (int)count - 1 <= work->coverage.full_x1;
         for (uint32_t lane = 0; lane < count; lane++) {
+            if (full_packet) {
+                packet.coverage[lane] = 8u;
+            } else {
+                const raster_coverage coverage =
+                    raster_coverage_evaluate(&work->coverage, packet_x0 + (int)lane);
+                packet.coverage[lane] = coverage.count;
+                if (coverage.count == 0u ||
+                    (!primitive->fragment.antialias && !(coverage.mask & 1u))) {
+                    live_mask &= (uint16_t)~(1u << lane);
+                }
+            }
             packet.lod_fraction[lane] = 0u;
-            packet.coverage[lane] = 8u;
             /* Texture rectangles carry no shade coefficients. The RDP
              * edgewalker supplies zero RGBA shade attributes for every lane.
              */
@@ -846,9 +862,14 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
             }
         }
 
+        if (live_mask == 0u) continue;
+
         if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {
             for (uint32_t lane = 0; lane < count; lane++) {
                 const uint16_t bit = (uint16_t)(1u << lane);
+                /* A lane the coverage rejected never reaches the depth buffer,
+                 * matching pipeline_render_triangle_span. */
+                if (!(live_mask & bit)) continue;
                 const uint32_t x = (uint32_t)work->x_begin + offset + lane;
                 const uint32_t pixel = (uint32_t)work->y *
                     primitive->framebuffer.color_image.width + x;
@@ -859,7 +880,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     0, depth_address,
                     mask_addr(memory, primitive->framebuffer.color_image.address +
                         pixel * primitive->framebuffer.bytes_per_pixel),
-                    8u, &depth_results[lane]);
+                    packet.coverage[lane], &depth_results[lane]);
                 if (depth_result != SR_OK) return depth_result;
                 if (!depth_results[lane].pass) live_mask &= (uint16_t)~bit;
                 if (!depth_results[lane].farther)

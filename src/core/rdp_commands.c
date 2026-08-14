@@ -172,10 +172,12 @@ static void decode_rect(rdp_rect_cmd *rect, const rdp_command *cmd)
 {
     rect->xl = (uint16_t)((cmd->words[0] >> 12) & 0xfffu);
     rect->yl = (uint16_t)(cmd->words[0] & 0xfffu);
+    rect->xh = (uint16_t)((cmd->words[1] >> 12) & 0xfffu);
+    rect->yh = (uint16_t)(cmd->words[1] & 0xfffu);
     rect->x1 = rect->xl >> 2;
     rect->y1 = rect->yl >> 2;
-    rect->x0 = ((cmd->words[1] >> 12) & 0xfffu) >> 2;
-    rect->y0 = (cmd->words[1] & 0xfffu) >> 2;
+    rect->x0 = rect->xh >> 2;
+    rect->y0 = rect->yh >> 2;
     rect->flip = cmd->id == RDP_CMD_TEXTURE_RECTANGLE_FLIP;
 
     if (cmd->id == RDP_CMD_TEXTURE_RECTANGLE || cmd->id == RDP_CMD_TEXTURE_RECTANGLE_FLIP) {

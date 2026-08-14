@@ -61,7 +61,13 @@ void pipeline_setup_triangle_span(const rdp_primitive_state *primitive,
     work->y = y;
     work->coverage.full_x0 = x_begin;
     work->coverage.full_x1 = x_end;
-    work->coverage.valid_rows = 0x0fu;
+    /* Default: the whole span counts as fully covered, so the per-sample edges
+     * are unreachable and carry the empty interval. Callers that have real edge
+     * data overwrite work->coverage wholesale. */
+    for (uint32_t row = 0; row < 4u; row++) {
+        work->coverage.left[row] = RASTER_COVERAGE_NEVER_LEFT;
+        work->coverage.right[row] = RASTER_COVERAGE_NEVER_RIGHT;
+    }
 
     if (decoded->has_depth) {
         work->depth_fixed = interpolate_attribute(decoded,
