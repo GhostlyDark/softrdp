@@ -408,6 +408,9 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
             for (uint32_t component = 0; component < 4u; component++) {
                 store_pack_8(&combined[component][offset], simd_combined[component]);
             }
+            /* Alpha compare consumes the first cycle's alpha. Cycle 1 overwrites
+             * the running value, so it has to be clamped and kept here. */
+            store_pack_8(&packet->compare_alpha[offset], simd_clamp_9(simd_combined[3]));
         }
         
         for (uint32_t component = 0; component < 4u; component++) {
@@ -445,6 +448,7 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
         combiner_value combined_value = {0, 0, 0, 0};
         if (state->two_cycle) {
             evaluate_cycle(&state->program.cycle[0], &inputs, &combined_value);
+            packet->compare_alpha[lane] = clamp_9(combined_value.a);
             inputs.texel0 = (rdp_color){
                 (uint8_t)packet->texel1[0][lane], (uint8_t)packet->texel1[1][lane],
                 (uint8_t)packet->texel1[2][lane], (uint8_t)packet->texel1[3][lane] };

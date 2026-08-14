@@ -39,6 +39,19 @@ static rdp_color dither_rgb(rdp_color color, uint8_t mode, uint32_t x, uint32_t 
     return color;
 }
 
+/* Both the final alpha and the two-cycle alpha-compare reference are biased by
+ * the same per-pixel value, so it lives in one place. The noise source is a
+ * pure function of the pixel, which is why calling this twice for one fragment
+ * is free of side effects. */
+static uint32_t alpha_dither_value(const uint8_t *matrix, bool invert, bool noise,
+                                   uint32_t x, uint32_t y, uint32_t primitive)
+{
+    if (noise) return rdp_pixel_noise(x, y, primitive) & 7u;
+    if (!matrix) return 0u;
+    const uint32_t value = matrix[((y & 3u) << 2) | (x & 3u)];
+    return invert ? (~value & 7u) : value;
+}
+
 static SR_ALWAYS_INLINE sr_result finish_color_lanes(sr_memory *memory,
                                     const rdp_primitive_state *primitive,
                                     rdp_fragment_block *packet,
@@ -148,6 +161,8 @@ sr_result fragment_finish_packet(sr_memory *memory,
         alpha_dither_invert = state->alpha_dither == 1u;
     }
     const uint32_t primitive_counter = primitive->color.primitive_counter;
+    const bool two_cycle_compare = state->blend.alpha_compare &&
+                                   state->blend.cycle_count == 2u;
 
     /* Alpha and coverage are pure packet arithmetic. Rejected lanes remain in
      * the packet and are removed from the shared active mask. */
@@ -155,6 +170,26 @@ sr_result fragment_finish_packet(sr_memory *memory,
         const uint16_t bit = (uint16_t)(1u << lane);
         packet->alpha[lane] = packet->color[3][lane];
         if (!(active & bit)) continue;
+        /* Two cycles compare the first cycle's alpha, which the combiner set
+         * aside; the second cycle's never reaches the comparator. Same coverage
+         * and dither rules, but computed here, before CVG_X_ALPHA rewrites the
+         * coverage this depends on. */
+        uint32_t compare_reference = 0u;
+        if (two_cycle_compare) {
+            compare_reference = packet->compare_alpha[lane];
+            if (compare_reference == 0xffu) compare_reference = 0x100u;
+            if (state->alpha_cvg_select) {
+                compare_reference = state->cvg_times_alpha
+                    ? ((compare_reference * packet->coverage[lane] + 4u) >> 3)
+                    : ((uint32_t)packet->coverage[lane] << 5);
+                if (compare_reference > 0xffu) compare_reference = 0xffu;
+            } else {
+                compare_reference += alpha_dither_value(
+                    alpha_dither_matrix, alpha_dither_invert, alpha_dither_noise,
+                    packet->x[lane], packet->y, primitive_counter);
+                if (compare_reference & 0x100u) compare_reference = 0xffu;
+            }
+        }
         const uint32_t combiner_alpha = packet->alpha[lane] == 0xffu
             ? 0x100u : packet->alpha[lane];
         const uint32_t scaled_alpha =
@@ -176,15 +211,9 @@ sr_result fragment_finish_packet(sr_memory *memory,
                 ? scaled_alpha : ((uint32_t)packet->coverage[lane] << 5);
             packet->alpha[lane] = (uint16_t)(value > 0xffu ? 0xffu : value);
         } else if (alpha_dither_matrix || alpha_dither_noise) {
-            uint8_t adith;
-            if (alpha_dither_noise) {
-                adith = (uint8_t)(rdp_pixel_noise(packet->x[lane], packet->y,
-                                                  primitive_counter) & 7u);
-            } else {
-                const uint32_t index = ((packet->y & 3u) << 2) | (packet->x[lane] & 3u);
-                adith = alpha_dither_matrix[index];
-                if (alpha_dither_invert) adith = (uint8_t)(~adith & 7u);
-            }
+            const uint32_t adith = alpha_dither_value(
+                alpha_dither_matrix, alpha_dither_invert, alpha_dither_noise,
+                packet->x[lane], packet->y, primitive_counter);
             const uint32_t dithered = (uint32_t)packet->alpha[lane] + adith;
             packet->alpha[lane] = dithered > 0xffu ? 0xffu : (uint16_t)dithered;
         }
@@ -195,7 +224,7 @@ sr_result fragment_finish_packet(sr_memory *memory,
                 ? (uint8_t)(rdp_pixel_noise(packet->x[lane], packet->y,
                                             primitive_counter) & 0xffu)
                 : state->blend.blend_color.a;
-            if (packet->alpha[lane] < threshold)
+            if ((two_cycle_compare ? compare_reference : packet->alpha[lane]) < threshold)
                 active &= (uint16_t)~bit;
         }
     }
