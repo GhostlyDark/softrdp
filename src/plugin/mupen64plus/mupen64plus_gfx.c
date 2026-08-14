@@ -179,6 +179,12 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle _CoreLibHandle, void *Co
      * Registering the defaults here is what puts the keys into mupen64plus.cfg
      * with their descriptions. The VALUES are read in RomOpen; only their
      * declaration belongs at startup.
+     *
+     * Whether a front-end then offers them is its own business - RMG, for one,
+     * only gives a settings button to plugins exporting its PluginConfig
+     * extension, so the keys are edited in the cfg file, exactly as they are for
+     * angrylion-plus. One warning if registration fails, because settings that
+     * quietly never appear are the hard case to diagnose.
      */
     m64p_handle configSoftRDP = NULL;
     if (ConfigOpenSection && ConfigSetDefaultBool && ConfigSetDefaultInt &&
