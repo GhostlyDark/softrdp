@@ -121,9 +121,10 @@ static rdp_color evaluate_cycle(const rdp_blend_state *s,
      *
      * The hardware additionally shifts both factors by amounts derived from the
      * depth deltas, and masks the A factor to a multiple of four. Neither is
-     * reproduced here: the shift derivation needs the hidden plane this renderer
-     * does not maintain, and feeding it a truncated stored delta is worse than
-     * not shifting at all.
+     * reproduced here: the shifts are derived per pixel from the stored delta
+     * exponent, so reproducing them means carrying two nibbles per lane out of
+     * the depth stage and into this one. The depth path now recovers that
+     * exponent at full precision, so the plumbing is all that is missing.
      */
     if ((c->factor_b & 3u) == 1u) raw_b |= 3u;
     const uint32_t b = raw_b + 1u;

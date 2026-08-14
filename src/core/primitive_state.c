@@ -55,6 +55,18 @@ static uint16_t compile_depth_delta(const rdp_depth_state *depth,
     return (uint16_t)normalized;
 }
 
+/* Both fields the depth stage needs, so the exponent's loop runs once per
+ * primitive instead of once per depth-tested pixel. */
+static void compile_depth_delta_state(rdp_depth_state *depth,
+                                      const raster_decoded_triangle *triangle)
+{
+    const uint16_t value = compile_depth_delta(depth, triangle);
+    depth->pixel_delta = value;
+    uint32_t exponent = 0u;
+    for (uint32_t bits = value; bits >>= 1u;) exponent++;
+    depth->delta_exponent = (uint8_t)exponent;
+}
+
 void pipeline_resolve_tile_bounds(const rdp_state *state,
                                   const tmem_state *tmem,
                                   uint32_t tile_index,
@@ -277,8 +289,14 @@ static void pipeline_compile_block_plan(rdp_primitive_state *primitive,
         ? (depth->update ? RDP_BLOCK_DEPTH_TEST_UPDATE : RDP_BLOCK_DEPTH_TEST)
         : (depth->update ? RDP_BLOCK_DEPTH_UPDATE : RDP_BLOCK_DEPTH_NONE);
     if (plan->depth != RDP_BLOCK_DEPTH_NONE && depth->image_address &&
-        (has_depth || depth->source_primitive))
+        (has_depth || depth->source_primitive)) {
         plan->stages |= RDP_BLOCK_STAGE_DEPTH;
+        /* Only a compare consults coverage, and only z-modes 0 and 1 consult the
+         * overflow it produces, so every other depth draw keeps the early test. */
+        if (depth->compare && primitive->fragment.cvg_times_alpha &&
+            (depth->mode & 3u) < 2u)
+            plan->stages |= RDP_BLOCK_STAGE_DEPTH_LATE;
+    }
     if (has_shade && (primitive->color.needs_shade ||
         (primitive->fragment.blend.input_mask & RDP_BLENDER_INPUT_SHADE_ALPHA)))
         plan->stages |= RDP_BLOCK_STAGE_SHADE;
@@ -346,8 +364,7 @@ void pipeline_compile_triangle(rdp_primitive_state *primitive,
                 pipeline_compile_texture(&primitive->lod_textures_cycle1[tile], registers, tmem, tile, true);
         }
     }
-    primitive->fragment.depth.pixel_delta = compile_depth_delta(
-        &primitive->fragment.depth, triangle);
+    compile_depth_delta_state(&primitive->fragment.depth, triangle);
     /* FILL_TRIANGLE describes the triangle payload (no shade/texture/depth),
      * not an unconditional framebuffer fill. In one/two-cycle mode it still
      * runs through the configured combiner and blender. */
@@ -417,8 +434,7 @@ const rdp_primitive_state *pipeline_compile_triangle_cached(
     cache_primitive.triangle = *triangle;
     cache_primitive.lod_max_level = triangle->position.max_level;
     cache_primitive.color.primitive_counter = registers->primitive_counter;
-    cache_primitive.fragment.depth.pixel_delta =
-        compile_depth_delta(&cache_primitive.fragment.depth, triangle);
+    compile_depth_delta_state(&cache_primitive.fragment.depth, triangle);
     return &cache_primitive;
 }
 

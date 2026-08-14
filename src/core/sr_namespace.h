@@ -35,7 +35,9 @@
 #define SR_NS_EVAL(a, b) SR_NS_JOIN(a, b)
 #define SR_NS(name) SR_NS_EVAL(name, SR_SCALE_SUFFIX)
 
+#define fragment_apply_alpha_packet SR_NS(fragment_apply_alpha_packet)
 #define fragment_finish_packet SR_NS(fragment_finish_packet)
+#define fragment_write_packet SR_NS(fragment_write_packet)
 #define framebuffer_fill_rect SR_NS(framebuffer_fill_rect)
 #define pipeline_combine_pixel SR_NS(pipeline_combine_pixel)
 #define pipeline_compile_cache_invalidate SR_NS(pipeline_compile_cache_invalidate)

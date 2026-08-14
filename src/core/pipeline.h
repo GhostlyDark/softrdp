@@ -61,7 +61,17 @@ typedef enum rdp_block_stage {
     RDP_BLOCK_STAGE_ALPHA_COMPARE = 1u << 3,
     RDP_BLOCK_STAGE_SHADE         = 1u << 4,
     RDP_BLOCK_STAGE_FILL          = 1u << 5,
-    RDP_BLOCK_STAGE_LOD           = 1u << 6
+    RDP_BLOCK_STAGE_LOD           = 1u << 6,
+    /*
+     * Run the depth stage after the alpha stage instead of before it. The depth
+     * test's overflow term is the sum of pixel and memory coverage, and CVG_X_ALPHA
+     * rewrites pixel coverage from the combiner's alpha - so on the hardware, which
+     * evaluates the combiner first, the depth test sees the scaled value. Testing
+     * early is worth the reordering everywhere else, because it rejects lanes
+     * before the texture and combiner stages run; this flag marks the draws where
+     * that would change the result.
+     */
+    RDP_BLOCK_STAGE_DEPTH_LATE    = 1u << 7
 } rdp_block_stage;
 
 typedef enum rdp_block_sampler_kind {

@@ -141,11 +141,10 @@ static SR_ALWAYS_INLINE sr_result finish_color_lanes(sr_memory *memory,
     return SR_OK;
 }
 
-sr_result fragment_finish_packet(sr_memory *memory,
-                                 const rdp_primitive_state *primitive,
-                                 rdp_fragment_block *packet)
+sr_result fragment_apply_alpha_packet(const rdp_primitive_state *primitive,
+                                      rdp_fragment_block *packet)
 {
-    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+    if (!primitive || !packet || packet->count > RDP_PACKET_LANES)
         return SR_ERROR_INVALID_ARGUMENT;
 
     const rdp_fragment_state *state = &primitive->fragment;
@@ -240,6 +239,22 @@ sr_result fragment_finish_packet(sr_memory *memory,
     }
 
     packet->accepted_mask = active;
+    return SR_OK;
+}
+
+/*
+ * Takes its lanes from accepted_mask rather than active_mask: a late depth stage
+ * runs between this and fragment_apply_alpha_packet and clears the lanes it
+ * rejects from there.
+ */
+sr_result fragment_write_packet(sr_memory *memory,
+                                const rdp_primitive_state *primitive,
+                                rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    const uint16_t active = packet->accepted_mask;
     /* Framebuffer format is constant for the primitive. Dispatch once per
      * packet so reads, dithering, packing, and writes specialize together. */
     switch (primitive->framebuffer.color_image.size) {
@@ -252,4 +267,13 @@ sr_result fragment_finish_packet(sr_memory *memory,
     default:
         return SR_ERROR_UNSUPPORTED;
     }
+}
+
+sr_result fragment_finish_packet(sr_memory *memory,
+                                 const rdp_primitive_state *primitive,
+                                 rdp_fragment_block *packet)
+{
+    const sr_result result = fragment_apply_alpha_packet(primitive, packet);
+    if (result != SR_OK) return result;
+    return fragment_write_packet(memory, primitive, packet);
 }

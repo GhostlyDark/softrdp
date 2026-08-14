@@ -39,9 +39,6 @@ typedef struct rdp_fragment_block {
      * consumes. Snapping in span setup keeps the per-lane shift out of
      * scalar_depth_test and halves this array against a 16.16 accumulator. */
     int32_t depth_snapped[RDP_PACKET_LANES];
-    uint32_t depth_address[RDP_PACKET_LANES];
-    uint16_t depth_value[RDP_PACKET_LANES];
-    uint16_t depth_update_mask;
     /* Per lane: the depth test's `farther` result, which gates the coverage
      * blend. Set for every lane that did not run a depth compare. */
     uint16_t depth_farther_mask;

@@ -463,6 +463,7 @@ typedef struct rdp_depth_result {
     uint32_t address;
     uint32_t sample;
     uint16_t compressed;
+    uint8_t hidden;
 } rdp_depth_result;
 
 static inline uint32_t rdp_depth_decompress(uint16_t stored)
@@ -488,21 +489,6 @@ static inline uint16_t rdp_depth_compress(uint32_t depth)
     if (depth < 0x3f000u) return (uint16_t)(((depth << 1) & 0x1ffcu) | 0xa000u);
     if (depth < 0x3f800u) return (uint16_t)(((depth << 2) & 0x1ffcu) | 0xc000u);
     return (uint16_t)(((depth << 2) & 0x1ffcu) | 0xe000u);
-}
-
-static inline uint32_t highest_depth_delta(uint32_t value)
-{
-    if (value == 0u) return 0u;
-    uint32_t result = 1u;
-    while (value >>= 1u) result <<= 1u;
-    return result;
-}
-
-static inline uint32_t depth_delta_exponent(uint32_t value)
-{
-    uint32_t exponent = 0u;
-    while (value >>= 1u) exponent++;
-    return exponent;
 }
 
 static inline sr_result scalar_depth_test(sr_memory *memory,
@@ -539,19 +525,42 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
         const uint32_t old_depth = rdp_depth_decompress(old_stored);
         const bool maximum = old_depth == 0x3ffffu;
         const bool in_front = new_depth < old_depth;
-        /* Only the upper two bits of the four-bit delta exponent survive in
-         * the stored halfword. The lower two belong in the hidden plane, which
-         * this path deliberately does not maintain: their only consumer is the
-         * coplanar handling (precision_factor / force_coplanar) that is not
-         * implemented, so carrying them would cost a load per depth-tested
-         * pixel to feed a comparison that cannot use them yet. Reinstate the
-         * two together. */
-        const uint32_t raw_memory_delta = (old_stored & 3u) << 2;
-        const uint32_t delta = highest_depth_delta(depth->pixel_delta |
-                                                   (1u << raw_memory_delta));
-        const bool nearer = new_depth <= old_depth + delta * 8u;
-        const bool farther = new_depth + delta * 8u >= old_depth;
+        /* The four-bit stored delta exponent: upper two bits in the halfword,
+         * lower two in the hidden plane. Both the stored and the incoming delta
+         * are single bits, so the hardware's comparator - the highest set bit of
+         * their union - is a max on the exponents, and the whole comparison
+         * stays out of the shifted domain until the final tolerance. */
+        const uint32_t raw_memory_delta = ((old_stored & 3u) << 2) |
+            sr_memory_read_hidden_depth(memory, addr, sample);
+        /* The stored value's own exponent field. Depth compressed with a coarse
+         * mantissa needs the tolerance widened to match, and a memory delta
+         * already at its maximum there means the surfaces cannot be separated
+         * at all: the comparison is forced coplanar. */
+        const uint32_t precision_factor = (old_stored >> 13) & 7u;
+        bool force_coplanar = false;
+        uint32_t memory_exponent = raw_memory_delta;
+        if (precision_factor < 3u) {
+            if (raw_memory_delta != 15u) {
+                const uint32_t floor_exponent = 4u - precision_factor;
+                memory_exponent = raw_memory_delta + 1u;
+                if (memory_exponent < floor_exponent)
+                    memory_exponent = floor_exponent;
+            } else {
+                force_coplanar = true;
+                memory_exponent = 15u;
+            }
+        }
+        const uint32_t exponent = memory_exponent > depth->delta_exponent
+            ? memory_exponent : depth->delta_exponent;
+        const uint32_t delta = 1u << (exponent + 3u);
+        const bool nearer = force_coplanar || new_depth <= old_depth + delta;
+        const bool farther = force_coplanar || new_depth + delta >= old_depth;
         result->farther = farther;
+        /* current_coverage is the pixel coverage as the alpha stage leaves it,
+         * which under CVG_X_ALPHA is not the geometric coverage span setup
+         * produced - hence RDP_BLOCK_STAGE_DEPTH_LATE, which moves this whole
+         * stage after that rewrite. Full coverage overflows against every
+         * possible memory value, so it needs neither the read nor the sum. */
         bool overflow = true;
         if ((depth->mode & 3u) < 2u && current_coverage != 8u) {
             uint8_t memory_coverage = 7u;
@@ -577,9 +586,9 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
         result->update = true;
         result->address = addr;
         result->sample = sample;
-        const uint32_t delta_exponent = depth_delta_exponent(depth->pixel_delta);
         result->compressed = (uint16_t)(rdp_depth_compress(new_depth) |
-                                        ((delta_exponent >> 2) & 3u));
+                                        ((depth->delta_exponent >> 2) & 3u));
+        result->hidden = (uint8_t)(depth->delta_exponent & 3u);
     }
     return SR_OK;
 }
@@ -594,6 +603,44 @@ static inline sr_result commit_depth_update(sr_memory *memory,
     }
     sr_memory_write_be16_sample(memory, depth->address, depth->compressed,
                                 depth->sample);
+    sr_memory_write_hidden_sample(memory, depth->address, depth->hidden,
+                                  depth->sample);
+    return SR_OK;
+}
+
+/*
+ * The depth stage for a whole packet. `lane_mask` is the mask the stage filters
+ * and narrows: active_mask when the stage runs before the texture and combiner
+ * stages, accepted_mask when RDP_BLOCK_STAGE_DEPTH_LATE puts it after the alpha
+ * stage instead. Either way it runs ahead of the colour write, which consumes
+ * both accepted_mask and depth_farther_mask.
+ */
+static inline sr_result pipeline_depth_stage(sr_memory *memory,
+                                             const rdp_primitive_state *primitive,
+                                             rdp_fragment_block *block,
+                                             uint16_t *lane_mask,
+                                             rdp_depth_result *results)
+{
+    /* Clearing one flag rather than zeroing the array: this is the only field
+     * the commit loop reads for a lane the stage skipped, and the results are
+     * a per-packet stack array on the hot path. */
+    for (uint32_t lane = 0; lane < block->count; lane++)
+        results[lane].update = false;
+    for (uint32_t lane = 0; lane < block->count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        /* A lane the coverage or alpha stage rejected never reaches the depth
+         * buffer. */
+        if (!(*lane_mask & bit)) continue;
+        const uint32_t x = block->x[lane];
+        const uint32_t depth_address = raster_depth_slot(memory, primitive, x,
+                                                         block->y);
+        const sr_result result = scalar_depth_test(memory, primitive,
+            block->depth_snapped[lane], depth_address, block->color_address[lane],
+            sr_sample_of(x, block->y), block->coverage[lane], &results[lane]);
+        if (result != SR_OK) return result;
+        if (!results[lane].pass) *lane_mask &= (uint16_t)~bit;
+        if (!results[lane].farther) block->depth_farther_mask &= (uint16_t)~bit;
+    }
     return SR_OK;
 }
 
@@ -605,7 +652,6 @@ static void setup_triangle_full_block(sr_memory *memory,
 {
     block->count = count;
     block->active_mask = count == RDP_PACKET_LANES ? 0xffffu : (uint16_t)((1u << count) - 1u);
-    block->depth_update_mask = 0u;
     block->depth_farther_mask = 0xffffu;
     block->y = (uint32_t)cursor->y;
     memset(block->coverage, 8, count * sizeof(block->coverage[0]));
@@ -775,27 +821,15 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
 
         if (block.active_mask == 0u) continue;
 
-        if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {
-            for (uint32_t lane = 0; lane < count; lane++) {
-                const uint16_t bit = (uint16_t)(1u << lane);
-                if (!(block.active_mask & bit)) continue;
-                rdp_depth_result depth;
-                const uint32_t depth_address = raster_depth_slot(memory,
-                    primitive, (uint32_t)block.x[lane], (uint32_t)work->y);
-                const sr_result result = scalar_depth_test(memory, primitive,
-                    block.depth_snapped[lane], depth_address,
-                    block.color_address[lane],
-                    sr_sample_of((uint32_t)block.x[lane], (uint32_t)work->y),
-                    block.coverage[lane], &depth);
-                if (result != SR_OK) return result;
-                if (!depth.pass) block.active_mask &= (uint16_t)~bit;
-                if (!depth.farther) block.depth_farther_mask &= (uint16_t)~bit;
-                if (depth.update) {
-                    block.depth_update_mask |= bit;
-                    block.depth_address[lane] = depth.address;
-                    block.depth_value[lane] = depth.compressed;
-                }
-            }
+        /* Written by pipeline_depth_stage, read by the commit loop below, which
+         * runs only when that stage did. */
+        rdp_depth_result depth_results[RDP_PACKET_LANES];
+        const bool depth_late =
+            (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH_LATE) != 0u;
+        if ((primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) && !depth_late) {
+            const sr_result result = pipeline_depth_stage(memory, primitive,
+                &block, &block.active_mask, depth_results);
+            if (result != SR_OK) return result;
         }
 
         if (block.active_mask == 0u) continue;
@@ -880,22 +914,21 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
         if (block.active_mask == 0u) continue;
 
         rdp_combiner_evaluate_packet(color_pipeline, &block);
-        sr_result result = fragment_finish_packet(memory, primitive, &block);
+        sr_result result = fragment_apply_alpha_packet(primitive, &block);
         if (result != SR_OK) return result;
-        for (uint32_t lane = 0; lane < count; lane++) {
-            /* The sample is recomputed rather than carried through the block:
-             * an initialiser that forgets it defaults to sample 0, which sends
-             * every sample's depth to the same word and leaves the other three
-             * reading zero - the nearest value. */
-            const rdp_depth_result depth = {
-                .update = (block.depth_update_mask & (uint16_t)(1u << lane)) != 0u,
-                .address = block.depth_address[lane],
-                .sample = sr_sample_of((uint32_t)block.x[lane], (uint32_t)work->y),
-                .compressed = block.depth_value[lane]
-            };
-            result = commit_depth_update(memory, &depth,
-                (block.accepted_mask & (uint16_t)(1u << lane)) != 0u);
+        if ((primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) && depth_late) {
+            result = pipeline_depth_stage(memory, primitive, &block,
+                                          &block.accepted_mask, depth_results);
             if (result != SR_OK) return result;
+        }
+        result = fragment_write_packet(memory, primitive, &block);
+        if (result != SR_OK) return result;
+        if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {
+            for (uint32_t lane = 0; lane < count; lane++) {
+                result = commit_depth_update(memory, &depth_results[lane],
+                    (block.accepted_mask & (uint16_t)(1u << lane)) != 0u);
+                if (result != SR_OK) return result;
+            }
         }
     }
 
@@ -920,9 +953,12 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
         const uint32_t count = total - offset < RDP_PACKET_LANES
             ? total - offset : RDP_PACKET_LANES;
         rdp_fragment_block packet;
-        rdp_depth_result depth_results[RDP_PACKET_LANES] = {0};
+        /* Written by pipeline_depth_stage, read by the commit loop below, which
+         * runs only when that stage did. */
+        rdp_depth_result depth_results[RDP_PACKET_LANES];
         packet.count = count;
         packet.depth_farther_mask = 0xffffu;
+        packet.y = (uint32_t)work->y;
         uint16_t live_mask = count == RDP_PACKET_LANES ? 0xffffu
             : (uint16_t)((1u << count) - 1u);
         /* Interior packets sit entirely inside the fully covered range and skip
@@ -944,6 +980,13 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                 }
             }
             packet.lod_fraction[lane] = 0u;
+            /* Filled here rather than just before the colour write: the depth
+             * stage addresses its lanes through them, and it may run either side
+             * of the combiner. Rectangles carry no depth interpolant. */
+            packet.x[lane] = (uint32_t)work->x_begin + offset + lane;
+            packet.color_address[lane] = raster_color_slot(memory, primitive,
+                packet.x[lane], (uint32_t)work->y);
+            packet.depth_snapped[lane] = 0;
             /* Texture rectangles carry no shade coefficients. The RDP
              * edgewalker supplies zero RGBA shade attributes for every lane.
              */
@@ -959,26 +1002,12 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
 
         if (live_mask == 0u) continue;
 
-        if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {
-            for (uint32_t lane = 0; lane < count; lane++) {
-                const uint16_t bit = (uint16_t)(1u << lane);
-                /* A lane the coverage rejected never reaches the depth buffer,
-                 * matching pipeline_render_triangle_span. */
-                if (!(live_mask & bit)) continue;
-                const uint32_t x = (uint32_t)work->x_begin + offset + lane;
-                const uint32_t depth_address = raster_depth_slot(memory,
-                    primitive, x, (uint32_t)work->y);
-                /* Rectangles carry no depth interpolant;  */
-                const sr_result depth_result = scalar_depth_test(memory, primitive,
-                    0, depth_address,
-                    raster_color_slot(memory, primitive, x, (uint32_t)work->y),
-                    sr_sample_of(x, (uint32_t)work->y),
-                    packet.coverage[lane], &depth_results[lane]);
-                if (depth_result != SR_OK) return depth_result;
-                if (!depth_results[lane].pass) live_mask &= (uint16_t)~bit;
-                if (!depth_results[lane].farther)
-                    packet.depth_farther_mask &= (uint16_t)~bit;
-            }
+        const bool depth_late =
+            (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH_LATE) != 0u;
+        if ((primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) && !depth_late) {
+            const sr_result depth_result = pipeline_depth_stage(memory, primitive,
+                &packet, &live_mask, depth_results);
+            if (depth_result != SR_OK) return depth_result;
         }
         if (live_mask == 0u) continue;
 
@@ -1089,19 +1118,22 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
 
         rdp_combiner_evaluate_packet(color, &packet);
         packet.active_mask = live_mask;
-        packet.y = (uint32_t)work->y;
-        for (uint32_t lane = 0; lane < count; lane++) {
-            packet.x[lane] = (uint32_t)work->x_begin + offset + lane;
-            packet.color_address[lane] = raster_color_slot(memory, primitive,
-                packet.x[lane], (uint32_t)work->y);
-        }
-        const sr_result result = fragment_finish_packet(memory, primitive, &packet);
+        sr_result result = fragment_apply_alpha_packet(primitive, &packet);
         if (result != SR_OK) return result;
-        for (uint32_t lane = 0; lane < count; lane++) {
-            const sr_result depth_result = commit_depth_update(memory,
-                &depth_results[lane],
-                (packet.accepted_mask & (uint16_t)(1u << lane)) != 0u);
-            if (depth_result != SR_OK) return depth_result;
+        if ((primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) && depth_late) {
+            result = pipeline_depth_stage(memory, primitive, &packet,
+                                          &packet.accepted_mask, depth_results);
+            if (result != SR_OK) return result;
+        }
+        result = fragment_write_packet(memory, primitive, &packet);
+        if (result != SR_OK) return result;
+        if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {
+            for (uint32_t lane = 0; lane < count; lane++) {
+                const sr_result depth_result = commit_depth_update(memory,
+                    &depth_results[lane],
+                    (packet.accepted_mask & (uint16_t)(1u << lane)) != 0u);
+                if (depth_result != SR_OK) return depth_result;
+            }
         }
     }
 

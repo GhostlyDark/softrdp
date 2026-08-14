@@ -269,6 +269,10 @@ typedef struct rdp_depth_state {
     uint16_t primitive_depth;
     uint16_t primitive_delta_z;
     uint16_t pixel_delta;
+    /* Index of pixel_delta's highest set bit - the hardware's dzpixenc. Bits
+     * 3:2 are stored in the depth halfword's low bits, bits 1:0 in the hidden
+     * plane. Compiled per primitive because it is one per draw, not per pixel. */
+    uint8_t delta_exponent;
     uint8_t mode;
     bool compare;
     bool update;

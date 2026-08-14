@@ -330,6 +330,32 @@ static inline uint8_t sr_memory_read_hidden_sample(const sr_memory *mem,
     return (uint8_t)(stored & 3u);
 }
 
+/*
+ * The depth buffer's use of the same plane: the low two bits of the delta-Z
+ * exponent, with the upper two in the stored halfword.
+ *
+ * This cannot share sr_memory_read_hidden_sample, whose clean-marker fallback
+ * reconstructs the bits from the stored LSB. That reconstruction is specific to
+ * coverage; on a depth word the LSB is a delta-Z *high* bit, so it would feed
+ * the high bit back in as the low ones. Depth memory the RDP never wrote reads
+ * as zero instead, which is what a foreign clear leaves on the hardware.
+ */
+static inline uint8_t sr_memory_read_hidden_depth(const sr_memory *mem,
+                                                  uint32_t addr, uint32_t sample)
+{
+#if SOFTRDP_SCALE > 1
+    const bool base = sample == 0u || !mem->sample_hidden;
+    const uint8_t *hidden = base ? mem->hidden
+        : mem->sample_hidden + (sample - 1u) * (mem->rdram_size >> 1);
+#else
+    (void)sample;
+    const uint8_t *hidden = mem->hidden;
+#endif
+    if (!hidden) return 0u;
+    const uint8_t stored = hidden[addr >> 1];
+    return (stored & SR_HIDDEN_CLEAN) ? 0u : (uint8_t)(stored & 3u);
+}
+
 static inline void sr_memory_write_hidden_sample(sr_memory *mem, uint32_t addr,
                                                  uint8_t value, uint32_t sample)
 {
