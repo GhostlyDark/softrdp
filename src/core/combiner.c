@@ -485,6 +485,13 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
                         (uint8_t)packet->texel1[2][lane], (uint8_t)packet->texel1[3][lane] },
             .primitive = state->primitive_color,
             .environment = state->environment_color,
+            /* Every state-derived input the SIMD path reads straight out of
+             * `state` has to be listed here too: this initialiser zero-fills
+             * whatever it omits, so a missing one is silently zero on the tail
+             * lanes alone - the last few pixels of a span, which reads as short
+             * dashes rather than an obviously wrong image. */
+            .key_center = state->key_center,
+            .key_scale = state->key_scale,
             .lod_fraction = packet->lod_fraction[lane],
             .primitive_lod_fraction = state->primitive_lod_fraction,
             .k4 = (uint16_t)state->convert_k4,
