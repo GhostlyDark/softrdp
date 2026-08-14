@@ -34,6 +34,14 @@ struct sr_context {
     uint32_t fb_depth_addr;
     uint32_t tex_addr;
     uint32_t scissor_yhi;
+    /*
+     * How far down the bound colour image primitives have actually reached,
+     * in hardware rows. A colour image states no height, and the scissor is
+     * only an upper bound - taking the scissor instead over-covers, and an
+     * over-covered import range reaches into whatever buffer follows this one.
+     * Reset whenever the target changes.
+     */
+    uint32_t fb_height;
     bool fb_color_write_pending;
     bool fb_depth_write_pending;
     bool fb_z_update;
@@ -275,6 +283,19 @@ static inline uint32_t image_bytes_per_pixel(rdp_texture_size size)
     }
 }
 
+/*
+ * `low_edge` is the primitive's bottom in quarter rows, the same units the
+ * scissor uses. Clipping to the scissor first is what keeps a primitive that
+ * runs off the bottom of the screen from inflating the buffer's height.
+ */
+static void fb_note_height(sr_context *ctx, uint32_t low_edge)
+{
+    const uint32_t limit = ctx->scissor_yhi;
+    if (limit && low_edge > limit) low_edge = limit;
+    const uint32_t rows = (low_edge + 3u) >> 2;
+    if (rows > ctx->fb_height) ctx->fb_height = rows;
+}
+
 static void fb_note_draw(sr_context *ctx)
 {
     ctx->fb_color_write_pending = true;
@@ -310,33 +331,59 @@ static bool tmem_load_needs_flush(const sr_context *ctx)
  * state stays consistent) and renders only its interleaved scanlines. In-order
  * replay preserves the temporal coupling between texture loads and later draws.
  *
- * Set to 0 to always replay serially. The dispatch also collapses on its own
- * when the pool has a single worker, so this switch is for isolating the
- * threading during debugging, not something a single-core machine needs.
- * Command buffering applies either way. */
-#define SOFTRDP_THREADED_REPLAY 1
+ * With threading off the dispatch is unchanged - the pool is simply one worker
+ * wide, the same shape a single-core machine produces. Command buffering
+ * applies either way. */
 
-/* How wide to build the pool. The compile-time switch is a policy input here
- * rather than a second code path: with threading off the pool is simply built
- * one worker wide, which is the same shape a single-core machine produces, so
- * the dispatch below stays one code path for every configuration. */
-static uint32_t replay_worker_count(void)
+/* How wide to build the pool. The host's choice is a policy input here rather
+ * than a second code path, so every configuration runs the same dispatch. */
+static uint32_t replay_worker_count(const sr_context *ctx)
 {
-#if SOFTRDP_THREADED_REPLAY
+    if (!ctx->host.threaded) return 1u;
     /* One worker per physical core. Hyperthread siblings share the cache and
      * the vector units the span loops lean on, and every worker additionally
      * replays the whole batch's setup work, so pairing workers onto one core
-     * costs more in duplicated replay than it wins in occupancy. */
+     * costs more in duplicated replay than it wins in occupancy.
+     *
+     * Sound at every scale: workers are partitioned by raster row, and a raster
+     * row is a row of the render target at any scale, so two workers never hold
+     * the same pixel. */
     return sr_threads_physical_cores();
-#else
-    return 1u;
-#endif
 }
 
 /* Render the accumulated batch: replay it across the worker pool, then reset. */
+#if SOFTRDP_SCALE > 1
+/*
+ * The batch's render targets, in bytes. Height comes from the primitives that
+ * have been queued, so it describes what this buffer is actually used for
+ * rather than what the scissor permits.
+ */
+static void fb_extent(const sr_context *ctx, uint32_t *color, uint32_t *depth)
+{
+    const uint32_t rows = ctx->fb_height;
+    *color = ctx->fb_width * rows * ctx->fb_bpp;
+    *depth = ctx->fb_width * rows * 2u;
+}
+#endif
+
 static void cmdbuf_flush(sr_context *ctx)
 {
     if (ctx->cmd_buffer_words == 0u) return;
+
+#if SOFTRDP_SCALE > 1
+    /*
+     * Import before the batch renders: the pending commands blend against and
+     * depth-test what is already in these buffers, and anything that reached
+     * them from outside the renderer is in sample 0 alone until now.
+     */
+    {
+        uint32_t color_bytes, depth_bytes;
+        fb_extent(ctx, &color_bytes, &depth_bytes);
+        if (color_bytes) sr_memory_import_foreign(&ctx->memory, ctx->fb_addr, color_bytes);
+        if (depth_bytes && ctx->fb_depth_addr)
+            sr_memory_import_foreign(&ctx->memory, ctx->fb_depth_addr, depth_bytes);
+    }
+#endif
 
     replay_job job;
     job.ctx = ctx;
@@ -346,7 +393,7 @@ static void cmdbuf_flush(sr_context *ctx)
     job.tmem[0] = &ctx->tmem;
     job.result[0] = SR_OK;
 
-    sr_threads_init(replay_worker_count());
+    sr_threads_init(replay_worker_count(ctx));
     const uint32_t workers = sr_threads_count();
 
     /* Seed the helper replicas once. Every worker then replays every command of
@@ -377,23 +424,74 @@ static void cmdbuf_flush(sr_context *ctx)
     for (uint32_t i = 0u; i < workers; i++)
         if (job.result[i] != SR_OK) ctx->debug.last_result = job.result[i];
 
+#if SOFTRDP_SCALE > 1
+    /*
+     * Take the result as the new reference. Without this the next import sees
+     * everything the batch just drew as a foreign write and flattens it onto
+     * sample 0 - which is exactly how the first attempt at this went wrong.
+     */
+    {
+        uint32_t color_bytes, depth_bytes;
+        fb_extent(ctx, &color_bytes, &depth_bytes);
+        if (color_bytes) sr_memory_take_reference(&ctx->memory, ctx->fb_addr, color_bytes);
+        if (depth_bytes && ctx->fb_depth_addr)
+            sr_memory_take_reference(&ctx->memory, ctx->fb_depth_addr, depth_bytes);
+    }
+#endif
+
     ctx->cmd_buffer_words = 0u;
     ctx->fb_color_write_pending = false;
     ctx->fb_depth_write_pending = false;
 }
 
+/*
+ * Whether this command ends the batch, asked WITHOUT touching the tracked
+ * state. The pending batch drew into the current target, so the flush it
+ * triggers has to see that target - not the one this command is about to
+ * install. Answering and mutating in one step pointed the reference refresh at
+ * the wrong buffer, which left the drawn buffer permanently marked as
+ * foreign-written and got its supersampled content flattened on the next batch.
+ */
+static bool hazard_needs_flush(const sr_context *ctx, const rdp_command *cmd)
+{
+    /* Switching either render target is itself a flush point; that is what lets
+     * a single tracked framebuffer suffice, since pending writes then always
+     * belong to the current target. The depth buffer counts too: without a
+     * flush here the batch's reference refresh would be applied to whichever
+     * depth buffer happened to be bound last. */
+    switch (cmd->id) {
+    case RDP_CMD_SET_COLOR_IMAGE:
+        return cmd->decoded.set_color_image.address != ctx->fb_addr ||
+               cmd->decoded.set_color_image.width != ctx->fb_width ||
+               image_bytes_per_pixel(cmd->decoded.set_color_image.size) != ctx->fb_bpp;
+    case RDP_CMD_SET_MASK_IMAGE:
+        return cmd->decoded.set_mask_image.address != ctx->fb_depth_addr;
+    /* A texture load overlapping a render target has to see the pending batch's
+     * output. This lives here rather than in hazard_track because only the
+     * answer matters - the load mutates none of the tracked state - and
+     * hazard_track's return value is not consulted. */
+    case RDP_CMD_LOAD_TILE:
+    case RDP_CMD_LOAD_BLOCK:
+    case RDP_CMD_LOAD_TLUT:
+        return tmem_load_needs_flush(ctx);
+    default:
+        return false;
+    }
+}
+
+/* Applied after any flush the command triggered, so the new state belongs to
+ * the batch that follows it. */
 static bool hazard_track(sr_context *ctx, const rdp_command *cmd)
 {
     switch (cmd->id) {
     case RDP_CMD_SET_COLOR_IMAGE: {
-        /* Switching render targets is itself a flush point; that is what lets a
-         * single tracked framebuffer suffice, since pending writes then always
-         * belong to the current target. */
         const uint32_t addr = cmd->decoded.set_color_image.address;
         const uint32_t width = cmd->decoded.set_color_image.width;
         const uint32_t bpp = image_bytes_per_pixel(cmd->decoded.set_color_image.size);
         const bool changed = addr != ctx->fb_addr || width != ctx->fb_width ||
                              bpp != ctx->fb_bpp;
+        /* A different buffer has its own extent; nothing carries over. */
+        if (changed) ctx->fb_height = 0u;
         ctx->fb_addr = addr;
         ctx->fb_width = width;
         ctx->fb_bpp = bpp;
@@ -402,9 +500,12 @@ static bool hazard_track(sr_context *ctx, const rdp_command *cmd)
     case RDP_CMD_SET_TEXTURE_IMAGE:
         ctx->tex_addr = cmd->decoded.set_texture_image.address;
         return false;
-    case RDP_CMD_SET_MASK_IMAGE:
-        ctx->fb_depth_addr = cmd->decoded.set_mask_image.address;
-        return false;
+    case RDP_CMD_SET_MASK_IMAGE: {
+        const uint32_t addr = cmd->decoded.set_mask_image.address;
+        const bool changed = addr != ctx->fb_depth_addr;
+        ctx->fb_depth_addr = addr;
+        return changed;
+    }
     case RDP_CMD_SET_SCISSOR:
         ctx->scissor_yhi = cmd->decoded.set_scissor.y1;
         return false;
@@ -420,9 +521,15 @@ static bool hazard_track(sr_context *ctx, const rdp_command *cmd)
     case RDP_CMD_SHADE_ZBUFFER_TRIANGLE:
     case RDP_CMD_SHADE_TEXTURE_TRIANGLE:
     case RDP_CMD_SHADE_TEXTURE_ZBUFFER_TRIANGLE:
+        /* The triangle's low edge, clipped by the scissor, in quarter rows. */
+        fb_note_height(ctx, (uint32_t)cmd->decoded.triangle.position.yl);
+        fb_note_draw(ctx);
+        return false;
     case RDP_CMD_TEXTURE_RECTANGLE:
     case RDP_CMD_TEXTURE_RECTANGLE_FLIP:
     case RDP_CMD_FILL_RECTANGLE:
+        /* Rectangle edges are whole pixels; scale to the same quarter rows. */
+        fb_note_height(ctx, (cmd->decoded.rect.y1 + 1u) << 2);
         fb_note_draw(ctx);
         return false;
 
@@ -548,6 +655,17 @@ void sr_flush(sr_context *ctx)
     cmdbuf_flush(ctx);
 }
 
+
+
+
+uint32_t sr_debug_read_sample(const sr_context *ctx, uint32_t address,
+                              uint32_t sample)
+{
+    if (!ctx || !ctx->memory.rdram) return 0u;
+    return sr_memory_read_be16_sample(&ctx->memory,
+                                      mask_addr(&ctx->memory, address), sample);
+}
+
 void sr_destroy(sr_context *ctx)
 {
     if (!ctx) return;
@@ -654,8 +772,9 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
         probe.id = id;
         probe.word_count = (uint8_t)ctx->cmd_word_count;
         memcpy(probe.words, ctx->cmd_words, ctx->cmd_word_count * sizeof(uint32_t));
-        if (rdp_decode_command(&probe) == SR_OK && hazard_track(ctx, &probe)) {
-            cmdbuf_flush(ctx);
+        if (rdp_decode_command(&probe) == SR_OK) {
+            if (hazard_needs_flush(ctx, &probe)) cmdbuf_flush(ctx);
+            hazard_track(ctx, &probe);
         }
 
         if (!cmdbuf_append(ctx, ctx->cmd_words, ctx->cmd_word_count)) {
@@ -697,6 +816,39 @@ sr_result sr_process_rdp_list(sr_context *ctx)
     return result;
 }
 
+/* Recorded on every plan build so a black frame can be told apart from a frame
+ * that was never asked for. */
+/*
+ * The buffer the VI is about to display, whoever wrote it. This is the path
+ * that catches content the renderer never drew - a CPU-blitted HUD, a decoded
+ * movie frame - including a small patch written into a buffer the renderer HAS
+ * drawn, which nothing else here would notice.
+ */
+static void import_scanout_range(sr_context *ctx)
+{
+#if SOFTRDP_SCALE > 1
+    const vi_scanout_plan *plan = &ctx->vi_plan;
+    if (plan->state != VI_SCANOUT_READY || plan->output_height == 0u ||
+        plan->source_stride == 0u)
+        return;
+    /* Two rows past the last sampled line: vertical interpolation reaches into
+     * the next one. */
+    const uint32_t rows = plan->y_samples[plan->output_height - 1u].source_y + 2u;
+    sr_memory_import_foreign(&ctx->memory, plan->origin,
+                             plan->source_stride * rows * plan->bytes_per_pixel);
+#else
+    (void)ctx;
+#endif
+}
+
+static void note_scanout(sr_context *ctx)
+{
+    ctx->debug.scanout_origin = ctx->vi_plan.origin;
+    ctx->debug.scanout_state = ctx->vi_plan.state;
+    ctx->debug.scanout_width = ctx->vi_plan.scanout_width;
+    ctx->debug.scanout_height = ctx->vi_plan.scanout_height;
+}
+
 sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out)
 {
     if (!ctx || !out) {
@@ -706,6 +858,8 @@ sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out)
     if (!ctx->vi_plan_prepared) {
         vi_latch_registers(&ctx->vi, &ctx->host);
         vi_build_scanout_plan(&ctx->vi, &ctx->memory, &ctx->vi_plan);
+        note_scanout(ctx);
+        import_scanout_range(ctx);
     }
     ctx->vi_plan_prepared = false;
 
@@ -719,9 +873,11 @@ sr_result sr_get_vi_frame_info(sr_context *ctx, sr_vi_frame_info *info)
     if (!ctx || !info) return SR_ERROR_INVALID_ARGUMENT;
     vi_latch_registers(&ctx->vi, &ctx->host);
     vi_build_scanout_plan(&ctx->vi, &ctx->memory, &ctx->vi_plan);
+    note_scanout(ctx);
+    import_scanout_range(ctx);
     ctx->vi_plan_prepared = true;
-    info->width = ctx->vi_plan.output_width;
-    info->height = ctx->vi_plan.output_height;
+    info->width = ctx->vi_plan.scanout_width;
+    info->height = ctx->vi_plan.scanout_height;
     info->display_width = ctx->vi_plan.display_width;
     info->display_height = ctx->vi_plan.display_height;
     info->display = ctx->vi_plan.state == VI_SCANOUT_READY;

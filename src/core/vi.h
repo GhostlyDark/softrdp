@@ -47,8 +47,32 @@ typedef struct vi_scanout_plan {
     uint32_t source_stride;
     uint32_t source_width;
     uint32_t bytes_per_pixel;
+    /* The sampling grid: one entry per hardware output pixel, which is what
+     * x_samples/y_samples are indexed by. */
     uint32_t output_width;
     uint32_t output_height;
+    /* The pixel buffer handed to the caller, which is what sr_get_vi_frame_info
+     * reports and what vi_execute_scanout validates against: one pixel per
+     * sample, so the supersampled image leaves the renderer intact and the
+     * presenter scales it to the same picture geometry display_width and
+     * display_height describe. */
+    uint32_t scanout_width;
+    uint32_t scanout_height;
+    /*
+     * The sampling walk, in the source's own units.
+     *
+     * x_samples/y_samples above tabulate it for the hardware output grid. A
+     * scaled build has SOFTRDP_SCALE times as many output pixels AND
+     * SOFTRDP_SCALE times as many source samples, and those two cancel: the
+     * step per output pixel is unchanged and only the start scales. Indexing
+     * the hardware table and picking a sub-sample instead would place samples
+     * at the wrong output positions - pairs bunched together with interpolated
+     * gaps between them, rather than evenly spread.
+     */
+    uint32_t sample_x_start;
+    uint32_t sample_x_add;
+    uint32_t sample_y_start;
+    uint32_t sample_y_add;
     /* Columns [active_x_begin, active_x_end) carry framebuffer content; the
      * guard-band columns outside are blanked, as the hardware VI blanks the
      * left/right border where its filter window would read out of bounds. */

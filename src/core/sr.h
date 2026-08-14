@@ -50,6 +50,25 @@ typedef struct sr_debug_stats {
     int32_t last_rect_t0;
     int32_t last_rect_dsdx;
     int32_t last_rect_dtdy;
+    /*
+     * Addresses of the offscreen surfaces the last dispatched batch was bound
+     * to, or 0 where no surface was bound. Zero throughout at scale 1, which
+     * renders into RDRAM and has no surfaces. Equal to each other when the
+     * depth buffer is the colour buffer, which is what a depth clear looks
+     * like.
+     */
+    uint32_t surface_color_address;
+    uint32_t surface_depth_address;
+    /*
+     * What scanout was asked to display and whether it found it. The VI origin
+     * is the buffer the game is showing; scanout_surface_found says whether any
+     * surface carries that address. A displayed frame needs the two to agree,
+     * and a mismatch is the difference between a picture and a black screen.
+     */
+    uint32_t scanout_origin;
+    uint32_t scanout_state;
+    uint32_t scanout_width;
+    uint32_t scanout_height;
 } sr_debug_stats;
 
 sr_context *sr_create(const sr_host_interface *host);
@@ -62,6 +81,14 @@ sr_result sr_process_rdp_list(sr_context *ctx);
  * automatically; callers that read rendered output without issuing a SYNC_FULL
  * (tests, benchmarks) must call this first. */
 void sr_flush(sr_context *ctx);
+
+/*
+ * One sample of the pixel at an RDRAM address. Sample 0 is what RDRAM itself
+ * holds; the rest live in the side planes and are otherwise invisible. Reads a
+ * halfword, which covers 16bpp colour and depth. Diagnostic only.
+ */
+uint32_t sr_debug_read_sample(const sr_context *ctx, uint32_t address,
+                              uint32_t sample);
 sr_result sr_get_vi_frame_info(sr_context *ctx, sr_vi_frame_info *info);
 sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out);
 sr_debug_stats sr_get_debug_stats(const sr_context *ctx);

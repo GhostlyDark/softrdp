@@ -22,10 +22,18 @@
 #define VI_V_OFFSET_NTSC 34
 #define VI_V_OFFSET_PAL 44
 
+/*
+ * Two source rows are live at once for vertical interpolation, and each is
+ * decoded once per sub-row, so the cache grows with the scale rather than
+ * thrashing between the sub-rows of one source line.
+ */
+#define VI_ROW_CACHE_SLOTS (2u * SOFTRDP_SCALE)
+
 typedef struct vi_row_cache {
-    sr_rgba8 rows[2][VI_MAX_SOURCE_WIDTH];
-    uint32_t row_index[2];
-    bool valid[2];
+    sr_rgba8 rows[VI_ROW_CACHE_SLOTS][VI_MAX_SOURCE_WIDTH * SOFTRDP_SCALE];
+    uint32_t row_index[VI_ROW_CACHE_SLOTS];
+    uint32_t sub_row[VI_ROW_CACHE_SLOTS];
+    bool valid[VI_ROW_CACHE_SLOTS];
     uint32_t next_slot;
 } vi_row_cache;
 
@@ -149,6 +157,8 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
     plan->bytes_per_pixel = type == VI_TYPE_RGBA5551 ? 2u : 4u;
     plan->output_width = (uint32_t)output_width;
     plan->output_height = (uint32_t)output_height;
+    plan->scanout_width = plan->output_width * (uint32_t)SOFTRDP_SCALE;
+    plan->scanout_height = plan->output_height * (uint32_t)SOFTRDP_SCALE;
     /* The VI blanks an 8-pixel left and 7-pixel right guard band unless that
      * edge is already clamped to the screen border. This is where the filter
      * window would sample past the framebuffer, so it also keeps the fetch from
@@ -175,6 +185,12 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
     plan->gamma_dither_enable = (vi->control & VI_CONTROL_GAMMA_DITHER) != 0;
     plan->divot_enable = (vi->control & VI_CONTROL_DIVOT) != 0;
     plan->dither_filter_enable = (vi->control & VI_CONTROL_DITHER_FILTER) != 0;
+
+    /* Scaled start, unchanged step: see sample_x_start in vi.h. */
+    plan->sample_x_start = x_start * (uint32_t)SOFTRDP_SCALE;
+    plan->sample_x_add = x_add;
+    plan->sample_y_start = y_start * (uint32_t)SOFTRDP_SCALE;
+    plan->sample_y_add = effective_y_add;
 
     uint32_t max_x = 0;
     uint32_t max_y = 0;
@@ -227,7 +243,6 @@ static void vi_build_rgba5551_table(void)
     }
     vi_rgba5551_table_ready = true;
 }
-
 typedef struct vi_aa_texel {
     uint8_t r, g, b;
     uint8_t coverage;
@@ -338,71 +353,88 @@ static void vi_filter_pixel(const vi_scanout_plan *plan, const sr_memory *memory
  */
 static inline void decode_row_16(const vi_scanout_plan *plan,
                                  const sr_memory *memory, uint32_t source_y,
-                                 sr_rgba8 *restrict row, bool apply_aa)
+                                 uint32_t sub_row, sr_rgba8 *restrict row,
+                                 bool apply_aa)
 {
     const uint32_t row_base = plan->origin + source_y * plan->source_stride * 2u;
     const uint32_t row_first = source_y * plan->source_stride;
     const uint32_t width = plan->source_width;
     const sr_rgba8 *restrict table = vi_rgba5551_table;
     for (uint32_t x = 0; x < width; x++) {
-        const uint32_t address = row_base + x * 2u;
-        const uint16_t raw = sr_memory_read_be16_fast(memory, address);
-        row[x] = table[raw];
-        if (apply_aa) {
-            const uint32_t coverage = (uint32_t)((raw & 1u) << 2) |
-                sr_memory_read_hidden_fast(memory, address, raw);
-            if (coverage != 7u)
-                vi_filter_pixel(plan, memory, row_first + x, coverage, &row[x]);
+        const uint32_t address = mask_addr(memory, row_base + x * 2u);
+        for (uint32_t sx = 0; sx < (uint32_t)SOFTRDP_SCALE; sx++) {
+            const uint32_t sample = sub_row * (uint32_t)SOFTRDP_SCALE + sx;
+            const uint32_t slot = x * (uint32_t)SOFTRDP_SCALE + sx;
+            const uint16_t raw = sr_memory_read_be16_sample(memory, address, sample);
+            row[slot] = table[raw];
+            if (apply_aa) {
+                const uint32_t coverage = (uint32_t)((raw & 1u) << 2) |
+                    sr_memory_read_hidden_sample(memory, address, raw, sample);
+                if (coverage != 7u)
+                    vi_filter_pixel(plan, memory, row_first + x, coverage, &row[slot]);
+            }
         }
     }
 }
 
 static inline void decode_row_32(const vi_scanout_plan *plan,
                                  const sr_memory *memory, uint32_t source_y,
-                                 sr_rgba8 *restrict row, bool apply_aa)
+                                 uint32_t sub_row, sr_rgba8 *restrict row,
+                                 bool apply_aa)
 {
     const uint32_t row_base = plan->origin + source_y * plan->source_stride * 4u;
     const uint32_t row_first = source_y * plan->source_stride;
     const uint32_t width = plan->source_width;
     for (uint32_t x = 0; x < width; x++) {
-        const uint32_t raw = sr_memory_read_be32_fast(memory, row_base + x * 4u);
-        row[x] = (sr_rgba8){(uint8_t)(raw >> 24), (uint8_t)(raw >> 16),
-                            (uint8_t)(raw >> 8), (uint8_t)raw};
-        if (apply_aa) {
-            const uint32_t coverage = (raw >> 5) & 7u;
-            if (coverage != 7u)
-                vi_filter_pixel(plan, memory, row_first + x, coverage, &row[x]);
+        const uint32_t address = mask_addr(memory, row_base + x * 4u);
+        for (uint32_t sx = 0; sx < (uint32_t)SOFTRDP_SCALE; sx++) {
+            const uint32_t sample = sub_row * (uint32_t)SOFTRDP_SCALE + sx;
+            const uint32_t slot = x * (uint32_t)SOFTRDP_SCALE + sx;
+            const uint32_t raw = sr_memory_read_be32_sample(memory, address, sample);
+            row[slot] = (sr_rgba8){(uint8_t)(raw >> 24), (uint8_t)(raw >> 16),
+                                   (uint8_t)(raw >> 8), (uint8_t)raw};
+            if (apply_aa) {
+                const uint32_t coverage = (raw >> 5) & 7u;
+                if (coverage != 7u)
+                    vi_filter_pixel(plan, memory, row_first + x, coverage, &row[slot]);
+            }
         }
     }
 }
 
 static void decode_row(const vi_scanout_plan *plan,
                        const sr_memory *memory, uint32_t source_y,
-                       sr_rgba8 *restrict row)
+                       uint32_t sub_row, sr_rgba8 *restrict row)
 {
-    const bool apply_aa = plan->aa_mode < VI_AA_RESAMP_ONLY;
+    /* The VI's antialiasing filter reconstructs an edge from a coverage value
+     * because the hardware has one sample per pixel to work with. Supersampling
+     * has already resolved those edges with real samples, so filtering again
+     * only blurs them. */
+    const bool apply_aa = SOFTRDP_SCALE == 1 && plan->aa_mode < VI_AA_RESAMP_ONLY;
     if (plan->bytes_per_pixel == 2u) {
-        if (apply_aa) decode_row_16(plan, memory, source_y, row, true);
-        else          decode_row_16(plan, memory, source_y, row, false);
+        if (apply_aa) decode_row_16(plan, memory, source_y, sub_row, row, true);
+        else          decode_row_16(plan, memory, source_y, sub_row, row, false);
     } else {
-        if (apply_aa) decode_row_32(plan, memory, source_y, row, true);
-        else          decode_row_32(plan, memory, source_y, row, false);
+        if (apply_aa) decode_row_32(plan, memory, source_y, sub_row, row, true);
+        else          decode_row_32(plan, memory, source_y, sub_row, row, false);
     }
 }
 
 static const sr_rgba8 *get_cached_row(vi_row_cache *cache,
                                       const vi_scanout_plan *plan,
                                       const sr_memory *memory,
-                                      uint32_t source_y)
+                                      uint32_t source_y, uint32_t sub_row)
 {
-    for (uint32_t slot = 0; slot < 2; slot++) {
-        if (cache->valid[slot] && cache->row_index[slot] == source_y)
+    for (uint32_t slot = 0; slot < VI_ROW_CACHE_SLOTS; slot++) {
+        if (cache->valid[slot] && cache->row_index[slot] == source_y &&
+            cache->sub_row[slot] == sub_row)
             return cache->rows[slot];
     }
-    const uint32_t slot = cache->next_slot++ & 1u;
-    decode_row(plan, memory, source_y, cache->rows[slot]);
+    const uint32_t slot = cache->next_slot++ % VI_ROW_CACHE_SLOTS;
+    decode_row(plan, memory, source_y, sub_row, cache->rows[slot]);
     cache->valid[slot] = true;
     cache->row_index[slot] = source_y;
+    cache->sub_row[slot] = sub_row;
     return cache->rows[slot];
 }
 
@@ -432,15 +464,15 @@ sr_result vi_execute_scanout(const vi_scanout_plan *plan,
     if (!plan || !memory || !out) return SR_ERROR_INVALID_ARGUMENT;
     out->valid = false;
     if (plan->state != VI_SCANOUT_READY) {
-        out->width = plan->output_width;
-        out->height = plan->output_height;
+        out->width = plan->scanout_width;
+        out->height = plan->scanout_height;
         return SR_OK;
     }
-    const uint32_t width = out->width ? out->width : plan->output_width;
-    const uint32_t height = out->height ? out->height : plan->output_height;
+    const uint32_t width = out->width ? out->width : plan->scanout_width;
+    const uint32_t height = out->height ? out->height : plan->scanout_height;
     const uint32_t stride = out->stride_pixels ? out->stride_pixels : width;
-    if (!out->pixels || width != plan->output_width ||
-        height != plan->output_height || stride < width)
+    if (!out->pixels || width != plan->scanout_width ||
+        height != plan->scanout_height || stride < width)
         return SR_ERROR_INVALID_ARGUMENT;
 
     if (plan->bytes_per_pixel == 2u && !vi_rgba5551_table_ready)
@@ -451,17 +483,28 @@ sr_result vi_execute_scanout(const vi_scanout_plan *plan,
     const bool interpolate = plan->aa_mode != VI_AA_REPLICATE;
     const uint32_t source_width = plan->source_width;
     const sr_rgba8 border = {0, 0, 0, 0};
-    const uint32_t active_begin = plan->active_x_begin < width
-        ? plan->active_x_begin : width;
-    const uint32_t active_end = plan->active_x_end < width
-        ? plan->active_x_end : width;
+    /* The guard band is stated in hardware output pixels and blanks the whole
+     * scaled square of each. */
+    const uint32_t band_begin = plan->active_x_begin * (uint32_t)SOFTRDP_SCALE;
+    const uint32_t band_end = plan->active_x_end * (uint32_t)SOFTRDP_SCALE;
+    const uint32_t active_begin = band_begin < width ? band_begin : width;
+    const uint32_t active_end = band_end < width ? band_end : width;
+
+    const uint32_t scaled_source_width = source_width * (uint32_t)SOFTRDP_SCALE;
 
     for (uint32_t y = 0; y < height; y++) {
-        const vi_y_sample ys = plan->y_samples[y];
+        /* Walk the scaled grid: one step per output pixel, in source samples.
+         * At scale 1 this reproduces y_samples exactly. */
+        const uint32_t y_coordinate = plan->sample_y_start + y * plan->sample_y_add;
+        const uint32_t scaled_row = y_coordinate >> 10;
+        const uint32_t y_fraction_scaled = (y_coordinate >> 5) & 31u;
+        const uint32_t next_scaled_row = scaled_row + 1u;
         const sr_rgba8 *restrict row0 = get_cached_row(&cache, plan, memory,
-                                                       ys.source_y);
-        const sr_rgba8 *restrict row1 = (interpolate && ys.fraction) ?
-            get_cached_row(&cache, plan, memory, ys.source_y + 1u) : NULL;
+            scaled_row / (uint32_t)SOFTRDP_SCALE, scaled_row % (uint32_t)SOFTRDP_SCALE);
+        const sr_rgba8 *restrict row1 = (interpolate && y_fraction_scaled) ?
+            get_cached_row(&cache, plan, memory,
+                           next_scaled_row / (uint32_t)SOFTRDP_SCALE,
+                           next_scaled_row % (uint32_t)SOFTRDP_SCALE) : NULL;
         sr_rgba8 *restrict destination = out->pixels + y * stride;
 
         for (uint32_t x = 0; x < active_begin; x++) destination[x] = border;
@@ -469,24 +512,30 @@ sr_result vi_execute_scanout(const vi_scanout_plan *plan,
 
         if (!interpolate) {
             /* Point sampling: straight gather, no per-pixel branching. */
-            for (uint32_t x = active_begin; x < active_end; x++)
-                destination[x] = row0[plan->x_samples[x].source_x];
+            for (uint32_t x = active_begin; x < active_end; x++) {
+                const uint32_t at = (plan->sample_x_start +
+                                     x * plan->sample_x_add) >> 10;
+                destination[x] = row0[at < scaled_source_width
+                                      ? at : scaled_source_width - 1u];
+            }
             continue;
         }
 
-        const uint32_t y_fraction = ys.fraction;
         for (uint32_t x = active_begin; x < active_end; x++) {
-            const vi_x_sample xs = plan->x_samples[x];
-            const uint32_t next_x = xs.source_x + 1u < source_width ?
-                                    xs.source_x + 1u : xs.source_x;
-            sr_rgba8 color = xs.fraction ?
-                lerp_color(row0[xs.source_x], row0[next_x], xs.fraction) :
-                row0[xs.source_x];
+            const uint32_t coordinate = plan->sample_x_start +
+                                        x * plan->sample_x_add;
+            const uint32_t fraction = (coordinate >> 5) & 31u;
+            uint32_t at = coordinate >> 10;
+            if (at >= scaled_source_width) at = scaled_source_width - 1u;
+            const uint32_t at_next = at + 1u < scaled_source_width ? at + 1u : at;
+            sr_rgba8 color = fraction ?
+                lerp_color(row0[at], row0[at_next], fraction) :
+                row0[at];
             if (row1) {
-                const sr_rgba8 lower = xs.fraction ?
-                    lerp_color(row1[xs.source_x], row1[next_x], xs.fraction) :
-                    row1[xs.source_x];
-                color = lerp_color(color, lower, y_fraction);
+                const sr_rgba8 lower = fraction ?
+                    lerp_color(row1[at], row1[at_next], fraction) :
+                    row1[at];
+                color = lerp_color(color, lower, y_fraction_scaled);
             }
             destination[x] = color;
         }

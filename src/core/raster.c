@@ -107,6 +107,39 @@ static raster_depth_setup decode_depth_setup(const uint32_t *w)
     return setup;
 }
 
+/*
+ * Lift a triangle setup into raster space.
+ *
+ * The y edges count quarter-scanlines and the x edges are 16.16 pixel
+ * coordinates, so both scale with the resolution. The dy slopes do not: they
+ * are already per quarter-scanline, and raster space has proportionally more
+ * quarter-scanlines per hardware scanline in exactly the same ratio as it has
+ * more x units per hardware pixel.
+ *
+ * The `& ~1` truncation the edge walker applies to an x origin is a hardware
+ * artefact at hardware precision, so it happens before the scaling rather than
+ * after, where it would be a no-op.
+ */
+static void scale_triangle_setup(raster_triangle_setup *setup)
+{
+#if SOFTRDP_SCALE > 1
+    setup->yh = (int16_t)(setup->yh * SOFTRDP_SCALE);
+    setup->ym = (int16_t)(setup->ym * SOFTRDP_SCALE);
+    setup->yl = (int16_t)(setup->yl * SOFTRDP_SCALE);
+    setup->xh = (setup->xh & ~1) * SOFTRDP_SCALE;
+    setup->xm = (setup->xm & ~1) * SOFTRDP_SCALE;
+    setup->xl = (setup->xl & ~1) * SOFTRDP_SCALE;
+#else
+    (void)setup;
+#endif
+}
+
+/* Scissor edges are 10.2 fixed point in hardware pixels. */
+static inline uint32_t scale_scissor(uint32_t edge)
+{
+    return edge * SOFTRDP_SCALE;
+}
+
 static int fixed_floor_div(int64_t value, int64_t scale)
 {
     int64_t quotient = value / scale;
@@ -150,7 +183,11 @@ static void raster_edge_cursor_init(raster_edge_cursor *cursor,
                                     const raster_triangle_setup *setup,
                                     int y)
 {
-    const int64_t yh_base = (int64_t)setup->yh & ~3ll;
+    /* Snapped at hardware precision: `& ~3` means "a whole hardware
+     * scanline", and applying it after scaling would snap to half of one,
+     * displacing the whole edge walk for every triangle whose yh happens to
+     * carry the bits the mask discards. */
+    const int64_t yh_base = sr_snap_scaled(setup->yh, 2u);
     const int32_t step_major = edge_step(setup->dxhdy);
     const int32_t step_upper = edge_step(setup->dxmdy);
     const int32_t step_lower = edge_step(setup->dxldy);
@@ -203,10 +240,10 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
         state->scissor_y1 <= state->scissor_y0) {
         return false;
     }
-    const int scissor_y0 = (int)state->scissor_y0;
-    const int scissor_y1 = (int)state->scissor_y1;
-    const int32_t scissor_x0 = (int32_t)state->scissor_x0 << 14;
-    const int32_t scissor_x1 = (int32_t)state->scissor_x1 << 14;
+    const int scissor_y0 = (int)scale_scissor(state->scissor_y0);
+    const int scissor_y1 = (int)scale_scissor(state->scissor_y1);
+    const int32_t scissor_x0 = (int32_t)scale_scissor(state->scissor_x0) << 14;
+    const int32_t scissor_x1 = (int32_t)scale_scissor(state->scissor_x1) << 14;
     int min_edge = 0x3fffffff;
     int max_edge = -0x3fffffff;
     int full_x0 = -0x3fffffff;
@@ -266,7 +303,11 @@ static bool fill_triangle_span_for_y(const raster_triangle_setup *setup,
                                      raster_span *span)
 {
     const int64_t y_center = (int64_t)y * 4 + 2;
-    const int64_t yh_base = (int64_t)setup->yh & ~3ll;
+    /* Snapped at hardware precision: `& ~3` means "a whole hardware
+     * scanline", and applying it after scaling would snap to half of one,
+     * displacing the whole edge walk for every triangle whose yh happens to
+     * carry the bits the mask discards. */
+    const int64_t yh_base = sr_snap_scaled(setup->yh, 2u);
     const int64_t dy_h = y_center - yh_base;
     const int64_t xh = (int64_t)edge_origin(setup->xh) +
         dy_h * edge_step(setup->dxhdy);
@@ -288,10 +329,10 @@ static bool fill_triangle_span_for_y(const raster_triangle_setup *setup,
         state->scissor_y1 <= state->scissor_y0) {
         return false;
     }
-    const int min_x = (int)((state->scissor_x0 + 3u) >> 2);
-    const int max_x = (int)((state->scissor_x1 - 1u) >> 2);
-    const int min_y = (int)((state->scissor_y0 + 3u) >> 2);
-    const int max_y = (int)((state->scissor_y1 - 1u) >> 2);
+    const int min_x = (int)((scale_scissor(state->scissor_x0) + 3u) >> 2);
+    const int max_x = (int)((scale_scissor(state->scissor_x1) - 1u) >> 2);
+    const int min_y = (int)((scale_scissor(state->scissor_y0) + 3u) >> 2);
+    const int max_y = (int)((scale_scissor(state->scissor_y1) - 1u) >> 2);
     if (y < min_y || y > max_y) return false;
     if (span->x0 < min_x) span->x0 = min_x;
     if (span->x1 > max_x) span->x1 = max_x;
@@ -336,6 +377,40 @@ typedef struct raster_rect {
     uint32_t y1;
 } raster_rect;
 
+/*
+ * Lift a clipped rectangle into raster space. One hardware pixel becomes a
+ * SOFTRDP_SCALE square, so the high edge grows to the last raster pixel still
+ * inside it. Applied after scissoring, which already rounds to whole hardware
+ * pixels and so loses nothing by running unscaled.
+ */
+/*
+ * Whether texture rectangles render with native-resolution coordinates. Both
+ * halves of the condition matter: at scale 1 the two are the same thing, and
+ * SOFTRDP_NATIVE_TEX_RECT can turn it off to see the difference.
+ *
+ * FILL_RECTANGLE needs no equivalent. Its bounds are whole hardware pixels
+ * (clip_rect_to_scissor runs before scale_rect, in hardware units), scale_rect
+ * maps them to whole sample blocks, and the colour does not vary across the
+ * rectangle - so it is already exactly what scale 1 would produce, magnified.
+ */
+#if SOFTRDP_SCALE > 1 && SOFTRDP_NATIVE_TEX_RECT
+#define SR_RECT_NATIVE 1
+#else
+#define SR_RECT_NATIVE 0
+#endif
+
+static inline void scale_rect(raster_rect *rect)
+{
+#if SOFTRDP_SCALE > 1
+    rect->x0 *= SOFTRDP_SCALE;
+    rect->y0 *= SOFTRDP_SCALE;
+    rect->x1 = rect->x1 * SOFTRDP_SCALE + (SOFTRDP_SCALE - 1u);
+    rect->y1 = rect->y1 * SOFTRDP_SCALE + (SOFTRDP_SCALE - 1u);
+#else
+    (void)rect;
+#endif
+}
+
 static bool clip_rect_to_scissor(raster_rect *rect, const rdp_state *state)
 {
     /* Scissor high edges are literal 10.2 fixed-point values. A high edge of 0
@@ -371,7 +446,8 @@ sr_result raster_submit_triangle(sr_memory *memory,
     if (!cmd) {
         return SR_ERROR_INVALID_ARGUMENT;
     }
-    const raster_decoded_triangle decoded = cmd->decoded.triangle;
+    raster_decoded_triangle decoded = cmd->decoded.triangle;
+    scale_triangle_setup(&decoded.position);
 
     const bool fill_triangle = cmd->id == RDP_CMD_FILL_TRIANGLE;
     const int yh = fill_triangle
@@ -450,15 +526,31 @@ static void rectangle_coverage_setup(raster_rect_coverage *out,
     static const int sample_min[4] = { 0, 2, 0, 2 };
     static const int sample_max[4] = { 4, 6, 4, 6 };
 
-    /* Quarter pixels to 16.16 */
-    const int32_t scissor_x0 = (int32_t)state->scissor_x0 << 14;
-    const int32_t scissor_x1 = (int32_t)state->scissor_x1 << 14;
-    const int32_t left = clamp_edge_x((int64_t)cmd->xh << 14, scissor_x0, scissor_x1);
-    const int32_t right = clamp_edge_x((int64_t)cmd->xl << 14, scissor_x0, scissor_x1);
+    /*
+     * Every bound is lifted into raster space before it is compared, the same
+     * way triangle_span_for_y does it. The span built here is evaluated against
+     * raster x in the pixel loop and raster sub-scanlines in
+     * rectangle_coverage_for_y, while the rectangle edges, the scissor and the
+     * sub-scanline bounds all arrive in hardware units. Leaving any of them
+     * unscaled collapses the fully covered range above scale 1, which rejects
+     * every lane and draws nothing.
+     */
+    /* Quarter pixels to 16.16, in raster space. */
+    const int32_t scissor_x0 = (int32_t)scale_scissor(state->scissor_x0) << 14;
+    const int32_t scissor_x1 = (int32_t)scale_scissor(state->scissor_x1) << 14;
+    const int32_t left = clamp_edge_x(((int64_t)cmd->xh * SOFTRDP_SCALE) << 14,
+                                      scissor_x0, scissor_x1);
+    const int32_t right = clamp_edge_x(((int64_t)cmd->xl * SOFTRDP_SCALE) << 14,
+                                       scissor_x0, scissor_x1);
     const bool empty = left >= right;
 
-    out->y_top = cmd->yh > state->scissor_y0 ? cmd->yh : state->scissor_y0;
-    out->y_bottom = cmd->yl < state->scissor_y1 ? cmd->yl : state->scissor_y1;
+    /* Quarter scanlines, likewise in raster space. */
+    const uint32_t rect_top = (uint32_t)cmd->yh * SOFTRDP_SCALE;
+    const uint32_t rect_bottom = (uint32_t)cmd->yl * SOFTRDP_SCALE;
+    const uint32_t scissor_y0 = scale_scissor(state->scissor_y0);
+    const uint32_t scissor_y1 = scale_scissor(state->scissor_y1);
+    out->y_top = rect_top > scissor_y0 ? rect_top : scissor_y0;
+    out->y_bottom = rect_bottom < scissor_y1 ? rect_bottom : scissor_y1;
 
     int full_x0 = -0x3fffffff;
     int full_x1 = 0x3fffffff;
@@ -537,12 +629,14 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
         rect.x1 = (rect_cmd->xl - 1u) >> 2;
         rect.y1 = (rect_cmd->yl - 1u) >> 2;
     }
-    const uint32_t base_x = rect.x0;
-    const uint32_t base_y = rect.y0;
-
     if (!clip_rect_to_scissor(&rect, state)) {
         return SR_OK;
     }
+    /* The texture origin is anchored at the unclipped rectangle, so it scales
+     * with the geometry rather than being derived from the clipped bounds. */
+    const uint32_t base_x = (uint32_t)rect_cmd->x0 * SOFTRDP_SCALE;
+    const uint32_t base_y = (uint32_t)rect_cmd->y0 * SOFTRDP_SCALE;
+    scale_rect(&rect);
 
     rdp_primitive_state primitive;
     pipeline_compile_rectangle(&primitive, state, tmem, tile_index);
@@ -567,10 +661,29 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
         if ((y % stride) != offset) {
             continue;
         }
+        /* dx and dy count raster steps into a derivative expressed per hardware
+         * pixel, so they go through the same snapped accumulation the triangle
+         * attributes use. */
         const int32_t dx = (int32_t)(rect.x0 - base_x);
         const int32_t dy = (int32_t)(y - base_y);
-        const int32_t s_fixed = s0 + dx * dsdx + dy * dsdy;
-        const int32_t t_fixed = t0 + dx * dtdx + dy * dtdy;
+#if SR_RECT_NATIVE
+        /* Native-resolution coordinates: drop the raster steps within a
+         * hardware pixel and keep the full per-hardware-pixel derivative, so
+         * every sample of that pixel samples the texel scale 1 would have. */
+        const int32_t s_fixed = (int32_t)(s0 + sr_native_steps(dsdx, dx) +
+                                               sr_native_steps(dsdy, dy));
+        const int32_t t_fixed = (int32_t)(t0 + sr_native_steps(dtdx, dx) +
+                                               sr_native_steps(dtdy, dy));
+        const int32_t span_dsdx = dsdx;
+        const int32_t span_dtdx = dtdx;
+#else
+        const int32_t s_fixed = (int32_t)(s0 + sr_scaled_steps(dsdx, dx) +
+                                               sr_scaled_steps(dsdy, dy));
+        const int32_t t_fixed = (int32_t)(t0 + sr_scaled_steps(dtdx, dx) +
+                                               sr_scaled_steps(dtdy, dy));
+        const int32_t span_dsdx = sr_scaled_derivative(dsdx);
+        const int32_t span_dtdx = sr_scaled_derivative(dtdx);
+#endif
         rdp_span_work work;
 
         pipeline_setup_rectangle_span((int)rect.x0,
@@ -578,13 +691,18 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
                                       (int)y,
                                       s_fixed,
                                       t_fixed,
-                                      dsdx,
-                                      dtdx,
+                                      span_dsdx,
+                                      span_dtdx,
                                       &work);
         if (edge_coverage) {
             rectangle_coverage_for_y(&work.coverage, &rect_coverage, y);
         }
         work.texture_coord_shift = 5u;
+#if SR_RECT_NATIVE
+        /* rect.x0 is a scaled hardware pixel, so the span's column offset shifts
+         * down to a hardware column exactly. */
+        work.texture_step_shift = (uint8_t)SR_SCALE_LOG2;
+#endif
         sr_result result = pipeline_render_span(memory, &primitive, &work);
         if (result != SR_OK) {
             return result;
@@ -631,6 +749,7 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
         rectangle_coverage_setup(&rect_coverage, state, &cmd->decoded.rect);
         const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
         const uint32_t offset = state->worker_offset;
+        scale_rect(&rect);
         for (uint32_t y = rect.y0; y <= rect.y1; y++) {
             if ((y % stride) != offset) {
                 continue;
@@ -647,6 +766,10 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
 
     rdp_framebuffer_state framebuffer;
     pipeline_compile_framebuffer(&framebuffer, state);
+    /* Fill takes raster coordinates like every other render path, so each
+     * sample of a covered hardware pixel is filled in its own right. A no-op at
+     * scale 1, where the two grids are the same. */
+    scale_rect(&rect);
     return framebuffer_fill_rect(memory,
                                  &framebuffer,
                                  rect.x0,

@@ -4,6 +4,7 @@
 #include "rdp_commands.h"
 #include "combiner.h"
 #include "raster_coverage.h"
+#include "sr_scale.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,13 @@ typedef struct rdp_span_work {
     int32_t dsdx_fixed;
     int32_t dtdx_fixed;
     uint8_t texture_coord_shift;
+    /*
+     * How many low bits of the column offset to drop before applying dsdx/dtdx,
+     * so a group of adjacent pixels shares one texture coordinate. Zero steps
+     * every pixel. Set to SR_SCALE_LOG2 by the native-resolution rectangle path,
+     * where the derivative is then the full per-hardware-pixel one.
+     */
+    uint8_t texture_step_shift;
     raster_shade_setup shade;
     raster_coverage_span coverage;
 } rdp_span_work;

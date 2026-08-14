@@ -34,6 +34,26 @@ typedef enum sr_vi_register {
 } sr_vi_register;
 
 typedef struct sr_host_interface {
+    /*
+     * Internal resolution: 1 = native, 2 = a 2x2 sample grid per pixel. 0 means
+     * "no preference" and is read as 1; out-of-range values are clamped.
+     *
+     * The renderer core is compiled once per scale and this selects WHICH core
+     * runs - see sr_dispatch.c. A core itself never reads it: inside a core the
+     * scale is a compile-time constant, exactly as it was when the plugin could
+     * only be built for one scale.
+     */
+    uint32_t scale;
+    /*
+     * Replay each batch across one worker per physical core. False builds the
+     * pool one worker wide, which is the same shape a single-core machine
+     * produces - not a second code path.
+     *
+     * Read when the pool is first built. The pool is process-wide and its width
+     * is fixed once created, so changing it means calling sr_threads_shutdown
+     * before the next context runs; the plugins do that at RomClosed.
+     */
+    bool threaded;
     uint8_t *rdram;
     uint32_t rdram_size;
     uint8_t *dmem;

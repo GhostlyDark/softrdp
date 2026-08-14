@@ -1,0 +1,74 @@
+#ifndef SR_PLUGIN_CONFIG_H
+#define SR_PLUGIN_CONFIG_H
+
+/*
+ * The two renderer options, and the one place their names, defaults and valid
+ * ranges are stated. Each front-end reads them from whatever its host provides
+ * - mupen64plus from its own config API, Project64 from an ini beside the DLL -
+ * but both land here to be validated, so the two cannot drift.
+ *
+ * Header-only and free of any host dependency, so it adds no build rules.
+ *
+ * Both are read once per ROM, at RomOpen. Neither can change while a ROM runs:
+ * the scale sizes the sample planes at context creation, and the worker pool is
+ * built once. Reading at RomOpen rather than at plugin load is what makes a
+ * changed setting take effect on ROM reload instead of an emulator restart.
+ */
+
+#include "../core/sr_scale.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Project64: the ini section beside the DLL. */
+#define SR_CONFIG_SECTION "SoftRDP"
+
+/*
+ * mupen64plus: the section in mupen64plus.cfg. The "Video-" prefix is the
+ * convention every video plugin follows, and it is what a front-end looks for
+ * when it offers per-plugin settings.
+ */
+#define SR_CONFIG_M64P_SECTION "Video-SoftRDP"
+#define SR_CONFIG_KEY_THREADED "Threaded"
+#define SR_CONFIG_KEY_SCALE "Scale"
+
+#define SR_CONFIG_DESC_THREADED \
+    "Render across all physical cores. False renders on one thread."
+#define SR_CONFIG_DESC_SCALE \
+    "Internal resolution: 1 = native, 2 = 2x per axis (4x the pixels)."
+
+/*
+ * The build's SOFTRDP_SCALE is the default rather than a hard 1, so building
+ * with SOFTRDP_SCALE=2 still means something now that both scales are always
+ * compiled in. A stock build defaults to 1.
+ */
+#define SR_CONFIG_DEFAULT_THREADED true
+#define SR_CONFIG_DEFAULT_SCALE ((uint32_t)SOFTRDP_SCALE)
+
+typedef struct sr_plugin_config {
+    bool threaded;
+    uint32_t scale;
+} sr_plugin_config;
+
+static inline sr_plugin_config sr_config_defaults(void)
+{
+    const sr_plugin_config config = {
+        .threaded = SR_CONFIG_DEFAULT_THREADED,
+        .scale = SR_CONFIG_DEFAULT_SCALE
+    };
+    return config;
+}
+
+/*
+ * Out-of-range values are clamped, never rejected: a hand-edited ini or a
+ * config file left over from a build with a higher SR_SCALE_MAX should still
+ * start the emulator rather than fail to render.
+ */
+static inline uint32_t sr_config_clamp_scale(long value)
+{
+    if (value < 1) return 1u;
+    if (value > SR_SCALE_MAX) return (uint32_t)SR_SCALE_MAX;
+    return (uint32_t)value;
+}
+
+#endif

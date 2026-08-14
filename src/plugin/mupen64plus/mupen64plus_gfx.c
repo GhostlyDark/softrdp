@@ -18,14 +18,22 @@ typedef void *HWND;
 
 #include "api/m64p_types.h"
 #include "api/m64p_config.h"
+#include "../sr_config.h"
 #include "api/m64p_plugin.h"
 #include "api/m64p_vidext.h"
 
 #include "../../core/sr.h"
+#include "../../core/sr_threads.h"
 #include "../../present/sr_present.h"
 
-#define M64P_MAX_FRAME_WIDTH 640u
-#define M64P_MAX_FRAME_HEIGHT 576u
+/*
+ * Sized for the largest scale selectable at runtime, not for the build default.
+ * The VI scans out an SR_SCALE_MAX square per hardware pixel, so a 2x frame is
+ * 1280 wide - and a cap of 640 rejects every frame, which reads as a black
+ * screen rather than as an error.
+ */
+#define M64P_MAX_FRAME_WIDTH (640u * SR_SCALE_MAX)
+#define M64P_MAX_FRAME_HEIGHT (576u * SR_SCALE_MAX)
 #define PLUGIN_VERSION              0x010600
 #define VIDEO_PLUGIN_API_VERSION    0x020500
 
@@ -52,6 +60,12 @@ static ptr_VidExt_GL_SetAttribute       CoreVideo_GL_SetAttribute = NULL;
 static ptr_VidExt_GL_SwapBuffers        CoreVideo_GL_SwapBuffers = NULL;
 
 static GFX_INFO g_gfx;
+/*
+ * Renderer options, read once per ROM in RomOpen. The defaults stand in until
+ * then, so a core too old to expose the config API still runs.
+ */
+static uint32_t g_scale = SR_CONFIG_DEFAULT_SCALE;
+static bool g_threaded = SR_CONFIG_DEFAULT_THREADED;
 static sr_context *g_context = NULL;
 static sr_present g_present;
 
@@ -83,7 +97,20 @@ static bool ensure_frame_storage(uint32_t width, uint32_t height)
     const uint32_t pixels = width * height;
     sr_rgba8 *new_pixels;
 
-    if (width == 0 || height == 0 || width > M64P_MAX_FRAME_WIDTH || height > M64P_MAX_FRAME_HEIGHT) {
+    if (width == 0 || height == 0 || width > M64P_MAX_FRAME_WIDTH ||
+        height > M64P_MAX_FRAME_HEIGHT) {
+        /* Reported once: refusing the frame here produces a black screen with
+         * nothing else to go on, which is exactly how this was missed before. */
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            msg_log(M64MSG_ERROR,
+                    "SoftRDP: frame %ux%u exceeds the %ux%u buffer limit; "
+                    "nothing will be displayed",
+                    width, height,
+                    (unsigned)M64P_MAX_FRAME_WIDTH,
+                    (unsigned)M64P_MAX_FRAME_HEIGHT);
+        }
         return false;
     }
 
@@ -146,6 +173,27 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle _CoreLibHandle, void *Co
         if (ConfigSaveSection) {
             ConfigSaveSection("Video-General");
         }
+    }
+
+    /*
+     * Registering the defaults here is what puts the keys into mupen64plus.cfg
+     * with their descriptions. The VALUES are read in RomOpen; only their
+     * declaration belongs at startup.
+     */
+    m64p_handle configSoftRDP = NULL;
+    if (ConfigOpenSection && ConfigSetDefaultBool && ConfigSetDefaultInt &&
+        ConfigSaveSection &&
+        ConfigOpenSection(SR_CONFIG_M64P_SECTION, &configSoftRDP) == M64ERR_SUCCESS) {
+        ConfigSetDefaultBool(configSoftRDP, SR_CONFIG_KEY_THREADED,
+                             SR_CONFIG_DEFAULT_THREADED ? 1 : 0,
+                             SR_CONFIG_DESC_THREADED);
+        ConfigSetDefaultInt(configSoftRDP, SR_CONFIG_KEY_SCALE,
+                            (int)SR_CONFIG_DEFAULT_SCALE, SR_CONFIG_DESC_SCALE);
+        ConfigSaveSection(SR_CONFIG_M64P_SECTION);
+    } else {
+        msg_log(M64MSG_WARNING,
+                "SoftRDP: could not register %s; built-in defaults will be used",
+                SR_CONFIG_M64P_SECTION);
     }
 
     g_plugin_initialized = true;
@@ -249,6 +297,25 @@ EXPORT int CALL RomOpen(void)
     if (g_win_width <= 0) g_win_width = 640;
     if (g_win_height <= 0) g_win_height = 480;
 
+    /*
+     * Per ROM, not per plugin load: the core stays loaded across ROM launches,
+     * so reading here means a changed setting takes effect on the next ROM
+     * rather than on the next emulator start. Neither value can change while a
+     * ROM runs - the scale sizes the sample planes when the context is created
+     * just below, and the worker pool is built once.
+     */
+    m64p_handle configSoftRDP = NULL;
+    if (ConfigOpenSection &&
+        ConfigOpenSection(SR_CONFIG_M64P_SECTION, &configSoftRDP) == M64ERR_SUCCESS) {
+        if (ConfigGetParamBool)
+            g_threaded = ConfigGetParamBool(configSoftRDP, SR_CONFIG_KEY_THREADED) != 0;
+        if (ConfigGetParamInt)
+            g_scale = sr_config_clamp_scale(
+                ConfigGetParamInt(configSoftRDP, SR_CONFIG_KEY_SCALE));
+    }
+    msg_log(M64MSG_INFO, "SoftRDP: scale %ux, threaded %s",
+            g_scale, g_threaded ? "on" : "off");
+
     if (CoreVideo_Init() != M64ERR_SUCCESS) {
         msg_log(M64MSG_ERROR, "SoftRDP: VidExt_Init failed.");
         return 0;
@@ -269,6 +336,8 @@ EXPORT int CALL RomOpen(void)
 
     sr_host_interface host;
     memset(&host, 0, sizeof(host));
+    host.scale = g_scale;
+    host.threaded = g_threaded;
     host.rdram = g_gfx.RDRAM;
     
     uint32_t rdram_size = 0x800000;
@@ -334,6 +403,13 @@ EXPORT void CALL RomClosed(void)
         sr_destroy(g_context);
         g_context = NULL;
     }
+    /*
+     * The worker pool is process-wide and its width is fixed once created, so
+     * without this a changed Threaded setting would not take effect until the
+     * emulator restarted. It is also required for safety: the workers run code
+     * in this library, and leaving them alive across an unload crashes.
+     */
+    sr_threads_shutdown();
     if (CoreVideo_Quit) {
         CoreVideo_Quit();
     }

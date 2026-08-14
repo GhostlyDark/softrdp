@@ -2,6 +2,7 @@
 #define RDP_MEMORY_H
 
 #include "sr_host.h"
+#include "sr_scale.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,10 +27,59 @@ typedef struct sr_memory {
     uint8_t *dmem;
     uint8_t *hidden;
     uint32_t hidden_size;
+#if SOFTRDP_SCALE > 1
+    /*
+     * Samples 1..SR_SCALE_SAMPLES-1 of every pixel, as whole extra copies of
+     * RDRAM laid end to end. Sample 0 is not here: it is the RDRAM pixel
+     * itself, so a scaled build writes the hardware-resolution image to the
+     * same place a scale-1 build does and RDRAM is correct by construction -
+     * no resolve pass, and texture loads from the frame buffer keep working.
+     *
+     * Addressed by the RDRAM address, which is the whole point. Render targets
+     * on this machine alias freely: a game binds one buffer at two widths, or
+     * renders a view into memory that overlaps another buffer and lets the
+     * overlap composite. Anything keyed per buffer cannot express that; keyed
+     * by address it needs no expressing.
+     */
+    uint8_t *sample_pixels;
+    uint32_t sample_pixels_size;
+    uint8_t *sample_hidden;
+    uint32_t sample_hidden_size;
+    /*
+     * RDRAM as the renderer last left it. Anything differing from it was
+     * written by someone else - a CPU store, a DMA, the RSP - and exists in
+     * sample 0 alone, because nothing outside this renderer knows the other
+     * samples are there. Comparing against this is how such a write reaches
+     * them; without it CPU-drawn content shows on one pixel in four.
+     */
+    uint8_t *reference;
+    uint32_t reference_size;
+#endif
 } sr_memory;
 
+/*
+ * `mem` must be zeroed or already initialised: the hidden plane is only resized
+ * when the host's RDRAM size changes, so init reads the previous size and frees
+ * the previous pointer.
+ */
 void sr_memory_init(sr_memory *mem, const sr_host_interface *host);
 void sr_memory_release(sr_memory *mem);
+
+/*
+ * Bring the extra samples of [addr, addr + bytes) up to date with anything
+ * written to RDRAM from outside the renderer, and take the range as the new
+ * reference. Call it before reading a range that something else may have
+ * touched - before rendering into a buffer, and before scanning one out.
+ *
+ * sr_memory_take_reference takes the range as the new reference without
+ * importing. Call it after rendering, so the renderer's own output is not
+ * mistaken for a foreign write next time round - without it the following
+ * import flattens everything the batch just drew.
+ *
+ * Both are no-ops at scale 1, where there are no other samples.
+ */
+void sr_memory_import_foreign(sr_memory *mem, uint32_t addr, uint32_t bytes);
+void sr_memory_take_reference(sr_memory *mem, uint32_t addr, uint32_t bytes);
 
 static inline uint32_t mask_addr(const sr_memory *mem, uint32_t addr)
 {
@@ -184,6 +234,114 @@ static inline void sr_memory_write_be16_fast(sr_memory *mem, uint32_t addr, uint
 static inline void sr_memory_write_be32_fast(sr_memory *mem, uint32_t addr, uint32_t value)
 {
     *(uint32_t *)(void *)&mem->rdram[addr] = value;
+}
+
+/*
+ * Sample addressing.
+ *
+ * Sample 0 is RDRAM. Every other sample is the same address in its own plane,
+ * so the byte swizzle, the wrap and the aliasing all behave exactly as they do
+ * for the hardware-resolution pixel - there is no second addressing scheme to
+ * keep consistent with the first.
+ */
+#if SOFTRDP_SCALE > 1
+static inline uint8_t *sr_sample_plane(sr_memory *mem, uint32_t sample)
+{
+    return mem->sample_pixels + (sample - 1u) * mem->rdram_size;
+}
+
+static inline const uint8_t *sr_sample_plane_const(const sr_memory *mem,
+                                                   uint32_t sample)
+{
+    return mem->sample_pixels + (sample - 1u) * mem->rdram_size;
+}
+#endif
+
+/*
+ * `base` selects RDRAM for sample 0 and the sample's plane otherwise. A failed
+ * allocation leaves sample_pixels null and every sample collapses onto RDRAM,
+ * which costs the extra detail but keeps each accessor defined.
+ */
+#if SOFTRDP_SCALE > 1
+#define SR_SAMPLE_BASE(mem, sample) \
+    (((sample) == 0u || !(mem)->sample_pixels) ? (mem)->rdram \
+                                               : sr_sample_plane((mem), (sample)))
+#define SR_SAMPLE_BASE_CONST(mem, sample) \
+    (((sample) == 0u || !(mem)->sample_pixels) \
+        ? (const uint8_t *)(mem)->rdram : sr_sample_plane_const((mem), (sample)))
+#else
+#define SR_SAMPLE_BASE(mem, sample) ((void)(sample), (mem)->rdram)
+#define SR_SAMPLE_BASE_CONST(mem, sample) ((void)(sample), (const uint8_t *)(mem)->rdram)
+#endif
+
+static inline uint8_t sr_memory_read_u8_sample(const sr_memory *mem, uint32_t addr,
+                                               uint32_t sample)
+{
+    return SR_SAMPLE_BASE_CONST(mem, sample)[addr ^ 3u];
+}
+
+static inline uint16_t sr_memory_read_be16_sample(const sr_memory *mem, uint32_t addr,
+                                                  uint32_t sample)
+{
+    return *(const uint16_t *)(const void *)&SR_SAMPLE_BASE_CONST(mem, sample)[addr ^ 2u];
+}
+
+static inline uint32_t sr_memory_read_be32_sample(const sr_memory *mem, uint32_t addr,
+                                                  uint32_t sample)
+{
+    return *(const uint32_t *)(const void *)&SR_SAMPLE_BASE_CONST(mem, sample)[addr];
+}
+
+static inline void sr_memory_write_u8_sample(sr_memory *mem, uint32_t addr,
+                                             uint8_t value, uint32_t sample)
+{
+    SR_SAMPLE_BASE(mem, sample)[addr ^ 3u] = value;
+}
+
+static inline void sr_memory_write_be16_sample(sr_memory *mem, uint32_t addr,
+                                               uint16_t value, uint32_t sample)
+{
+    *(uint16_t *)(void *)&SR_SAMPLE_BASE(mem, sample)[addr ^ 2u] = value;
+}
+
+static inline void sr_memory_write_be32_sample(sr_memory *mem, uint32_t addr,
+                                               uint32_t value, uint32_t sample)
+{
+    *(uint32_t *)(void *)&SR_SAMPLE_BASE(mem, sample)[addr] = value;
+}
+
+/* The hidden plane carries one byte per 16-bit word, so a sample's plane is
+ * half the size of a pixel plane and indexed the same way. */
+static inline uint8_t sr_memory_read_hidden_sample(const sr_memory *mem,
+                                                   uint32_t addr, uint16_t word,
+                                                   uint32_t sample)
+{
+#if SOFTRDP_SCALE > 1
+    const bool base = sample == 0u || !mem->sample_hidden;
+    const uint8_t *hidden = base ? mem->hidden
+        : mem->sample_hidden + (sample - 1u) * (mem->rdram_size >> 1);
+#else
+    (void)sample;
+    const uint8_t *hidden = mem->hidden;
+#endif
+    if (!hidden) return (word & 1u) ? 3u : 0u;
+    const uint8_t stored = hidden[addr >> 1];
+    if (stored & SR_HIDDEN_CLEAN) return (word & 1u) ? 3u : 0u;
+    return (uint8_t)(stored & 3u);
+}
+
+static inline void sr_memory_write_hidden_sample(sr_memory *mem, uint32_t addr,
+                                                 uint8_t value, uint32_t sample)
+{
+#if SOFTRDP_SCALE > 1
+    const bool base = sample == 0u || !mem->sample_hidden;
+    uint8_t *hidden = base ? mem->hidden
+        : mem->sample_hidden + (sample - 1u) * (mem->rdram_size >> 1);
+#else
+    (void)sample;
+    uint8_t *hidden = mem->hidden;
+#endif
+    if (hidden) hidden[addr >> 1] = (uint8_t)(value & 3u);
 }
 
 #endif

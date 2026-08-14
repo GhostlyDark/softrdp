@@ -6,6 +6,7 @@
  */
 
 #include "combiner.h"
+#include "sr_scale.h"
 #include <string.h>
 #include <immintrin.h>
 
@@ -388,9 +389,18 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
      * nothing but arithmetic in it and vectorizes; the fragment stage's own
      * loop, which reads and writes the framebuffer, does not. */
     if (state->needs_noise) {
+        /*
+         * Indexed by the HARDWARE pixel, not the raster one. Noise is a spatial
+         * pattern on the display grid, so the samples of one hardware pixel must
+         * share a value; raster coordinates give each of them its own, which
+         * reads as speckle over any surface using noise. Doing it here means the
+         * combiner and the fragment stage both inherit it.
+         */
         for (uint32_t lane = 0; lane < count; lane++) {
-            packet->noise[lane] = rdp_pixel_noise(packet->x[lane], packet->y,
-                                                  state->primitive_counter);
+            packet->noise[lane] =
+                rdp_pixel_noise(sr_raster_to_pixel(packet->x[lane]),
+                                sr_raster_to_pixel(packet->y),
+                                state->primitive_counter);
         }
     }
 

@@ -94,9 +94,10 @@ static SR_ALWAYS_INLINE sr_result finish_color_lanes(sr_memory *memory,
         rdp_memory_pixel memory_pixel;
         const bool need_read = packet->coverage[lane] < 8u
             ? read_unless_full_coverage : read_always;
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
         const sr_result result = framebuffer_read_memory_address(
             memory, size, packet->color_address[lane],
-            need_read, &memory_pixel);
+            need_read, sample, &memory_pixel);
         if (result != SR_OK) return result;
         const uint8_t memory_coverage = memory_pixel.coverage;
         const bool overflow = ((packet->coverage[lane] + memory_coverage) & 8u) != 0u;
@@ -124,13 +125,17 @@ static SR_ALWAYS_INLINE sr_result finish_color_lanes(sr_memory *memory,
         default: final_coverage = memory_coverage; break;
         }
         pixel.a = (uint8_t)((final_coverage << 5) | 0x1fu);
-        const uint32_t pixel_index = packet->y *
-            primitive->framebuffer.color_image.width + packet->x[lane];
+        /* The 8bpp lane split keys on the hardware pixel, not the raster one. */
+        const uint32_t pixel_index =
+            sr_raster_to_pixel(packet->y) * primitive->framebuffer.color_image.width +
+            sr_raster_to_pixel(packet->x[lane]);
         if (size == RDP_SIZE_16BPP)
-            pixel = dither_rgb(pixel, state->rgb_dither, packet->x[lane], packet->y,
+            pixel = dither_rgb(pixel, state->rgb_dither,
+                               sr_raster_to_pixel(packet->x[lane]),
+                               sr_raster_to_pixel(packet->y),
                                packet->noise[lane]);
         const sr_result write_result = framebuffer_write_color_address(
-            memory, size, packet->color_address[lane], pixel_index, pixel);
+            memory, size, packet->color_address[lane], pixel_index, sample, pixel);
         if (write_result != SR_OK) return write_result;
     }
     return SR_OK;
@@ -161,6 +166,12 @@ sr_result fragment_finish_packet(sr_memory *memory,
     }
     const bool two_cycle_compare = state->blend.alpha_compare &&
                                    state->blend.cycle_count == 2u;
+    /* Dither is a spatial pattern on the DISPLAY pixel grid, not on the raster
+     * grid. Indexing it by raster coordinates gives the samples of one hardware
+     * pixel different thresholds, which shows up as a fine checkerboard over
+     * every flat surface. The noise in the packet needs no such correction: it
+     * is already filled from hardware coordinates in combiner.c. */
+    const uint32_t dither_y = sr_raster_to_pixel(packet->y);
 
     /* Alpha and coverage are pure packet arithmetic. Rejected lanes remain in
      * the packet and are removed from the shared active mask. */
@@ -184,7 +195,8 @@ sr_result fragment_finish_packet(sr_memory *memory,
             } else {
                 compare_reference += alpha_dither_value(
                     alpha_dither_matrix, alpha_dither_invert, alpha_dither_noise,
-                    packet->noise[lane], packet->x[lane], packet->y);
+                    packet->noise[lane], sr_raster_to_pixel(packet->x[lane]),
+                    dither_y);
                 if (compare_reference & 0x100u) compare_reference = 0xffu;
             }
         }
@@ -211,7 +223,8 @@ sr_result fragment_finish_packet(sr_memory *memory,
         } else if (alpha_dither_matrix || alpha_dither_noise) {
             const uint32_t adith = alpha_dither_value(
                 alpha_dither_matrix, alpha_dither_invert, alpha_dither_noise,
-                packet->noise[lane], packet->x[lane], packet->y);
+                packet->noise[lane], sr_raster_to_pixel(packet->x[lane]),
+                dither_y);
             const uint32_t dithered = (uint32_t)packet->alpha[lane] + adith;
             packet->alpha[lane] = dithered > 0xffu ? 0xffu : (uint16_t)dithered;
         }

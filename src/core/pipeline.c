@@ -385,9 +385,10 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
 }
 
 static inline int32_t rectangle_sample_coord(int32_t base, int32_t step,
-                                             uint32_t index, uint8_t shift)
+                                             uint32_t index, uint8_t shift,
+                                             uint8_t step_shift)
 {
-    const int64_t accumulated = (int64_t)base + (int64_t)step * index;
+    const int64_t accumulated = (int64_t)base + (int64_t)step * (index >> step_shift);
     return shift ? (int32_t)(accumulated >> shift) : (int32_t)accumulated;
 }
 
@@ -419,11 +420,48 @@ static inline int32_t depth_centroid_snap(int32_t z,
     return snapped >> 5;
 }
 
+/*
+ * Raster coordinates address the scaled grid; RDRAM addresses do not. Both
+ * framebuffers are indexed by the hardware pixel containing the raster pixel,
+ * with the sample index picking the slot inside it. At scale 1 these are the
+ * plain expressions they replaced.
+ */
+static inline uint32_t raster_pixel_index(const rdp_primitive_state *primitive,
+                                          uint32_t raster_x, uint32_t raster_y)
+{
+    return sr_raster_to_pixel(raster_y) * primitive->framebuffer.color_image.width +
+           sr_raster_to_pixel(raster_x);
+}
+
+/*
+ * Both frame buffers are addressed by the RDRAM address of the hardware pixel
+ * the raster pixel belongs to; the sample picks which of its samples. Aliasing
+ * between render targets therefore behaves exactly as it does on hardware,
+ * because the addressing is the hardware's.
+ */
+static inline uint32_t raster_color_slot(const sr_memory *memory,
+                                         const rdp_primitive_state *primitive,
+                                         uint32_t raster_x, uint32_t raster_y)
+{
+    return mask_addr(memory, primitive->framebuffer.color_image.address +
+                     raster_pixel_index(primitive, raster_x, raster_y) *
+                     primitive->framebuffer.bytes_per_pixel);
+}
+
+static inline uint32_t raster_depth_slot(const sr_memory *memory,
+                                         const rdp_primitive_state *primitive,
+                                         uint32_t raster_x, uint32_t raster_y)
+{
+    return mask_addr(memory, primitive->fragment.depth.image_address +
+                     raster_pixel_index(primitive, raster_x, raster_y) * 2u);
+}
+
 typedef struct rdp_depth_result {
     bool pass;
     bool update;
     bool farther;
     uint32_t address;
+    uint32_t sample;
     uint16_t compressed;
 } rdp_depth_result;
 
@@ -472,12 +510,14 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
                                           int32_t depth_snapped,
                                           uint32_t addr,
                                           uint32_t color_addr,
+                                          uint32_t sample,
                                           uint8_t current_coverage,
                                           rdp_depth_result *result)
 {
     const rdp_depth_state *depth = &primitive->fragment.depth;
     *result = (rdp_depth_result){ .pass = true, .farther = true };
-    if ((!primitive->triangle.has_depth && !depth->source_primitive) || depth->image_address == 0) {
+    if ((!primitive->triangle.has_depth && !depth->source_primitive) ||
+        depth->image_address == 0 || addr == FB_SLOT_NONE) {
         return SR_OK;
     }
 
@@ -494,7 +534,7 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
                     overflow == 2u ? 0x3ffffu : 0u;
     }
     if (depth->compare)
-        old_stored = sr_memory_read_be16_fast(memory, addr);
+        old_stored = sr_memory_read_be16_sample(memory, addr, sample);
     if (depth->compare) {
         const uint32_t old_depth = rdp_depth_decompress(old_stored);
         const bool maximum = old_depth == 0x3ffffu;
@@ -520,7 +560,7 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
                 rdp_memory_pixel memory_pixel;
                 const sr_result read_result = framebuffer_read_memory_address(memory,
                     primitive->framebuffer.color_image.size, color_addr, true,
-                    &memory_pixel);
+                    sample, &memory_pixel);
                 if (read_result != SR_OK) return read_result;
                 memory_coverage = memory_pixel.coverage;
             }
@@ -536,6 +576,7 @@ static inline sr_result scalar_depth_test(sr_memory *memory,
     if (result->pass && depth->update) {
         result->update = true;
         result->address = addr;
+        result->sample = sample;
         const uint32_t delta_exponent = depth_delta_exponent(depth->pixel_delta);
         result->compressed = (uint16_t)(rdp_depth_compress(new_depth) |
                                         ((delta_exponent >> 2) & 3u));
@@ -548,10 +589,11 @@ static inline sr_result commit_depth_update(sr_memory *memory,
                                             bool fragment_accepted)
 {
     if (!depth->update) return SR_OK;
-    if (!fragment_accepted) {
+    if (!fragment_accepted || depth->address == FB_SLOT_NONE) {
         return SR_OK;
     }
-    sr_memory_write_be16_fast(memory, depth->address, depth->compressed);
+    sr_memory_write_be16_sample(memory, depth->address, depth->compressed,
+                                depth->sample);
     return SR_OK;
 }
 
@@ -573,27 +615,31 @@ static void setup_triangle_full_block(sr_memory *memory,
         if (primitive->color.needs_texel1)
             memset(block->texel1, 0, sizeof(block->texel1));
     }
-    const uint32_t first_pixel = (uint32_t)cursor->y * primitive->framebuffer.color_image.width +
-                                 (uint32_t)cursor->x_begin;
-    const uint32_t first_color_address = primitive->framebuffer.color_image.address +
-                                         first_pixel * primitive->framebuffer.bytes_per_pixel;
     const raster_decoded_triangle *decoded = &primitive->triangle;
-    const int32_t dsdx = decoded->texture.dsdx & ~0x1f;
-    const int32_t dtdx = decoded->texture.dtdx & ~0x1f;
-    const int32_t dwdx = decoded->texture.dwdx & ~0x1f;
-    const int32_t dr[4] = { decoded->shade.drdx & ~0x1f, decoded->shade.dgdx & ~0x1f,
-                            decoded->shade.dbdx & ~0x1f, decoded->shade.dadx & ~0x1f };
+    /* One lane is one raster step. The span start arrived exactly snapped from
+     * span setup; within the span the per-step derivative is used directly,
+     * which costs the low bit per step at scale 2 - the same order as the
+     * hardware's own per-step truncation. */
+    const int32_t dsdx = sr_scaled_derivative(decoded->texture.dsdx & ~0x1f);
+    const int32_t dtdx = sr_scaled_derivative(decoded->texture.dtdx & ~0x1f);
+    const int32_t dwdx = sr_scaled_derivative(decoded->texture.dwdx & ~0x1f);
+    const int32_t dzdx = sr_scaled_derivative(decoded->depth.dzdx);
+    const int32_t dzdy = sr_scaled_derivative(decoded->depth.dzdy);
+    const int32_t dr[4] = { sr_scaled_derivative(decoded->shade.drdx & ~0x1f),
+                            sr_scaled_derivative(decoded->shade.dgdx & ~0x1f),
+                            sr_scaled_derivative(decoded->shade.dbdx & ~0x1f),
+                            sr_scaled_derivative(decoded->shade.dadx & ~0x1f) };
     const int32_t base[4] = { cursor->shade.r, cursor->shade.g, cursor->shade.b, cursor->shade.a };
     for (uint32_t lane = 0; lane < count; lane++) {
         block->x[lane] = cursor->x_begin + (int)lane;
-        block->color_address[lane] = mask_addr(memory,
-            first_color_address + lane * primitive->framebuffer.bytes_per_pixel);
+        block->color_address[lane] = raster_color_slot(memory, primitive,
+            (uint32_t)block->x[lane], (uint32_t)cursor->y);
         /* Full coverage: centroid offsets are zero, so this is the plain
          * shift. setup_triangle_edge_block re-snaps the lanes that are only
          * partially covered. */
         block->depth_snapped[lane] = depth_centroid_snap(
-            (int32_t)(cursor->depth_fixed + (int64_t)lane * decoded->depth.dzdx),
-            decoded->depth.dzdx, decoded->depth.dzdy, 0u, 0u);
+            (int32_t)(cursor->depth_fixed + (int64_t)lane * dzdx),
+            dzdx, dzdy, 0u, 0u);
         const int32_t s = (int32_t)((uint32_t)cursor->s_fixed + lane * (uint32_t)dsdx);
         const int32_t t = (int32_t)((uint32_t)cursor->t_fixed + lane * (uint32_t)dtdx);
         const int32_t w = (int32_t)((uint32_t)cursor->w_fixed + lane * (uint32_t)dwdx);
@@ -606,7 +652,7 @@ static void setup_triangle_full_block(sr_memory *memory,
         }
         block->lod_fraction[lane] = 0u;
     }
-    if (decoded->has_depth) cursor->depth_fixed += (int64_t)count * decoded->depth.dzdx;
+    if (decoded->has_depth) cursor->depth_fixed += (int64_t)count * dzdx;
     if (primitive->block_plan.stages & RDP_BLOCK_STAGE_TEXTURE) {
         cursor->s_fixed = (int32_t)((uint32_t)cursor->s_fixed + count * (uint32_t)dsdx);
         cursor->t_fixed = (int32_t)((uint32_t)cursor->t_fixed + count * (uint32_t)dtdx);
@@ -632,14 +678,23 @@ static void setup_triangle_edge_block(sr_memory *memory,
     setup_triangle_full_block(memory, primitive, cursor, count, block);
 
     const raster_decoded_triangle *decoded = &primitive->triangle;
+    /* Same raster-step derivatives the full block uses. Getting these wrong
+     * here is invisible in a triangle's interior and wrong on every edge, which
+     * is where neighbouring triangles have to agree. */
     const int32_t shade_dx[4] = {
-        decoded->shade.drdx & ~0x1f, decoded->shade.dgdx & ~0x1f,
-        decoded->shade.dbdx & ~0x1f, decoded->shade.dadx & ~0x1f
+        sr_scaled_derivative(decoded->shade.drdx & ~0x1f),
+        sr_scaled_derivative(decoded->shade.dgdx & ~0x1f),
+        sr_scaled_derivative(decoded->shade.dbdx & ~0x1f),
+        sr_scaled_derivative(decoded->shade.dadx & ~0x1f)
     };
     const int32_t shade_dy[4] = {
-        decoded->shade.drdy, decoded->shade.dgdy,
-        decoded->shade.dbdy, decoded->shade.dady
+        sr_scaled_derivative(decoded->shade.drdy),
+        sr_scaled_derivative(decoded->shade.dgdy),
+        sr_scaled_derivative(decoded->shade.dbdy),
+        sr_scaled_derivative(decoded->shade.dady)
     };
+    const int32_t dzdx = sr_scaled_derivative(decoded->depth.dzdx);
+    const int32_t dzdy = sr_scaled_derivative(decoded->depth.dzdy);
     const int32_t shade_base[4] = {
         start.shade.r, start.shade.g, start.shade.b, start.shade.a
     };
@@ -666,9 +721,8 @@ static void setup_triangle_edge_block(sr_memory *memory,
                 coverage.first_x, coverage.first_y);
         }
         block->depth_snapped[lane] = depth_centroid_snap(
-            (int32_t)(start.depth_fixed + (int64_t)lane * decoded->depth.dzdx),
-            decoded->depth.dzdx, decoded->depth.dzdy,
-            coverage.first_x, coverage.first_y);
+            (int32_t)(start.depth_fixed + (int64_t)lane * dzdx),
+            dzdx, dzdy, coverage.first_x, coverage.first_y);
     }
 }
 
@@ -690,7 +744,6 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
     if (work->x_end < work->x_begin) {
         return SR_OK;
     }
-
     const raster_decoded_triangle *decoded = &primitive->triangle;
     const rdp_color_pipeline_state *color_pipeline = &primitive->color;
     rdp_span_work cursor = *work;
@@ -727,13 +780,12 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
                 const uint16_t bit = (uint16_t)(1u << lane);
                 if (!(block.active_mask & bit)) continue;
                 rdp_depth_result depth;
-                const uint32_t depth_address = mask_addr(memory,
-                    primitive->fragment.depth.image_address +
-                    ((uint32_t)work->y * primitive->framebuffer.color_image.width +
-                     block.x[0]) * 2u + lane * 2u);
+                const uint32_t depth_address = raster_depth_slot(memory,
+                    primitive, (uint32_t)block.x[lane], (uint32_t)work->y);
                 const sr_result result = scalar_depth_test(memory, primitive,
                     block.depth_snapped[lane], depth_address,
                     block.color_address[lane],
+                    sr_sample_of((uint32_t)block.x[lane], (uint32_t)work->y),
                     block.coverage[lane], &depth);
                 if (result != SR_OK) return result;
                 if (!depth.pass) block.active_mask &= (uint16_t)~bit;
@@ -770,21 +822,26 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
                 int32_t raw_s[RDP_PACKET_LANES], raw_t[RDP_PACKET_LANES];
                 int32_t raw_y_s[RDP_PACKET_LANES], raw_y_t[RDP_PACKET_LANES];
                 int32_t raw_w[RDP_PACKET_LANES], raw_y_w[RDP_PACKET_LANES];
+                /* The LOD neighbour is one raster step away, so these use the
+                 * raster-step derivatives like every other stepping site. */
+                const int32_t lod_dsdx = sr_scaled_derivative(decoded->texture.dsdx & ~0x1f);
+                const int32_t lod_dtdx = sr_scaled_derivative(decoded->texture.dtdx & ~0x1f);
+                const int32_t lod_dwdx = sr_scaled_derivative(decoded->texture.dwdx & ~0x1f);
+                const int32_t lod_dsdy = sr_scaled_derivative(decoded->texture.dsdy);
+                const int32_t lod_dtdy = sr_scaled_derivative(decoded->texture.dtdy);
+                const int32_t lod_dwdy = sr_scaled_derivative(decoded->texture.dwdy);
                 for (uint32_t lane = 0; lane < count; lane++) {
-                    raw_s[lane] = (int32_t)((uint32_t)block.s[lane] + (uint32_t)(decoded->texture.dsdx & ~0x1f));
-                    raw_t[lane] = (int32_t)((uint32_t)block.t[lane] + (uint32_t)(decoded->texture.dtdx & ~0x1f));
-                    raw_w[lane] = (int32_t)((uint32_t)block.w[lane] + (uint32_t)(decoded->texture.dwdx & ~0x1f));
+                    raw_s[lane] = (int32_t)((uint32_t)block.s[lane] + (uint32_t)lod_dsdx);
+                    raw_t[lane] = (int32_t)((uint32_t)block.t[lane] + (uint32_t)lod_dtdx);
+                    raw_w[lane] = (int32_t)((uint32_t)block.w[lane] + (uint32_t)lod_dwdx);
                     if (color_pipeline->cycle_type == RDP_CYCLE_1) {
-                        raw_y_s[lane] = (int32_t)((uint32_t)block.s[lane] +
-                            2u * (uint32_t)(decoded->texture.dsdx & ~0x1f));
-                        raw_y_t[lane] = (int32_t)((uint32_t)block.t[lane] +
-                            2u * (uint32_t)(decoded->texture.dtdx & ~0x1f));
-                        raw_y_w[lane] = (int32_t)((uint32_t)block.w[lane] +
-                            2u * (uint32_t)(decoded->texture.dwdx & ~0x1f));
+                        raw_y_s[lane] = (int32_t)((uint32_t)block.s[lane] + 2u * (uint32_t)lod_dsdx);
+                        raw_y_t[lane] = (int32_t)((uint32_t)block.t[lane] + 2u * (uint32_t)lod_dtdx);
+                        raw_y_w[lane] = (int32_t)((uint32_t)block.w[lane] + 2u * (uint32_t)lod_dwdx);
                     } else {
-                        raw_y_s[lane] = (int32_t)((uint32_t)block.s[lane] + (uint32_t)decoded->texture.dsdy);
-                        raw_y_t[lane] = (int32_t)((uint32_t)block.t[lane] + (uint32_t)decoded->texture.dtdy);
-                        raw_y_w[lane] = (int32_t)((uint32_t)block.w[lane] + (uint32_t)decoded->texture.dwdy);
+                        raw_y_s[lane] = (int32_t)((uint32_t)block.s[lane] + (uint32_t)lod_dsdy);
+                        raw_y_t[lane] = (int32_t)((uint32_t)block.t[lane] + (uint32_t)lod_dtdy);
+                        raw_y_w[lane] = (int32_t)((uint32_t)block.w[lane] + (uint32_t)lod_dwdy);
                     }
                 }
                 if (primitive->block_plan.coordinates == RDP_BLOCK_COORD_PERSPECTIVE) {
@@ -826,9 +883,15 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
         sr_result result = fragment_finish_packet(memory, primitive, &block);
         if (result != SR_OK) return result;
         for (uint32_t lane = 0; lane < count; lane++) {
+            /* The sample is recomputed rather than carried through the block:
+             * an initialiser that forgets it defaults to sample 0, which sends
+             * every sample's depth to the same word and leaves the other three
+             * reading zero - the nearest value. */
             const rdp_depth_result depth = {
                 .update = (block.depth_update_mask & (uint16_t)(1u << lane)) != 0u,
-                .address = block.depth_address[lane], .compressed = block.depth_value[lane]
+                .address = block.depth_address[lane],
+                .sample = sr_sample_of((uint32_t)block.x[lane], (uint32_t)work->y),
+                .compressed = block.depth_value[lane]
             };
             result = commit_depth_update(memory, &depth,
                 (block.accepted_mask & (uint16_t)(1u << lane)) != 0u);
@@ -903,15 +966,13 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                  * matching pipeline_render_triangle_span. */
                 if (!(live_mask & bit)) continue;
                 const uint32_t x = (uint32_t)work->x_begin + offset + lane;
-                const uint32_t pixel = (uint32_t)work->y *
-                    primitive->framebuffer.color_image.width + x;
-                const uint32_t depth_address = mask_addr(memory,
-                    primitive->fragment.depth.image_address + pixel * 2u);
+                const uint32_t depth_address = raster_depth_slot(memory,
+                    primitive, x, (uint32_t)work->y);
                 /* Rectangles carry no depth interpolant;  */
                 const sr_result depth_result = scalar_depth_test(memory, primitive,
                     0, depth_address,
-                    mask_addr(memory, primitive->framebuffer.color_image.address +
-                        pixel * primitive->framebuffer.bytes_per_pixel),
+                    raster_color_slot(memory, primitive, x, (uint32_t)work->y),
+                    sr_sample_of(x, (uint32_t)work->y),
                     packet.coverage[lane], &depth_results[lane]);
                 if (depth_result != SR_OK) return depth_result;
                 if (!depth_results[lane].pass) live_mask &= (uint16_t)~bit;
@@ -931,9 +992,11 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     int32_t t_arr[RDP_PACKET_LANES];
                     for (uint32_t lane = 0; lane < count; lane++) {
                         s_arr[lane] = rectangle_sample_coord(work->s_fixed,
-                            work->dsdx_fixed, offset + lane, work->texture_coord_shift);
+                            work->dsdx_fixed, offset + lane, work->texture_coord_shift,
+                            work->texture_step_shift);
                         t_arr[lane] = rectangle_sample_coord(work->t_fixed,
-                            work->dtdx_fixed, offset + lane, work->texture_coord_shift);
+                            work->dtdx_fixed, offset + lane, work->texture_coord_shift,
+                            work->texture_step_shift);
                     }
                     const uint16_t sample_mask =
                         texel0_sample_mask(primitive, live_mask, count);
@@ -994,9 +1057,11 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                 if (!(sample_mask & bit)) continue;
                 const bool live = (live_mask & bit) != 0u;
                 const int32_t s = rectangle_sample_coord(work->s_fixed,
-                    work->dsdx_fixed, offset + lane, work->texture_coord_shift);
+                    work->dsdx_fixed, offset + lane, work->texture_coord_shift,
+                    work->texture_step_shift);
                 const int32_t t = rectangle_sample_coord(work->t_fixed,
-                    work->dtdx_fixed, offset + lane, work->texture_coord_shift);
+                    work->dtdx_fixed, offset + lane, work->texture_coord_shift,
+                    work->texture_step_shift);
                 rdp_color texel0, texel1;
                 const bool ok0 = !color->needs_texel0 ||
                     sample_compiled_texture(primitive->tmem,
@@ -1025,14 +1090,10 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
         rdp_combiner_evaluate_packet(color, &packet);
         packet.active_mask = live_mask;
         packet.y = (uint32_t)work->y;
-        const uint32_t first_pixel = (uint32_t)work->y * primitive->framebuffer.color_image.width +
-                                     (uint32_t)work->x_begin + offset;
-        const uint32_t first_address = primitive->framebuffer.color_image.address +
-                                       first_pixel * primitive->framebuffer.bytes_per_pixel;
         for (uint32_t lane = 0; lane < count; lane++) {
             packet.x[lane] = (uint32_t)work->x_begin + offset + lane;
-            packet.color_address[lane] = mask_addr(memory,
-                first_address + lane * primitive->framebuffer.bytes_per_pixel);
+            packet.color_address[lane] = raster_color_slot(memory, primitive,
+                packet.x[lane], (uint32_t)work->y);
         }
         const sr_result result = fragment_finish_packet(memory, primitive, &packet);
         if (result != SR_OK) return result;
@@ -1067,18 +1128,19 @@ sr_result pipeline_render_copy_rectangle_span(sr_memory *memory,
                                                const rdp_span_work *work)
 {
     if (!memory || !primitive || !work) return SR_ERROR_INVALID_ARGUMENT;
-    int32_t s_accumulated = work->s_fixed;
-    int32_t t_accumulated = work->t_fixed;
+    /* Indexed from the span start rather than accumulated, so texture_step_shift
+     * can hold the coordinate across the samples of one hardware pixel. */
     for (int x = work->x_begin; x <= work->x_end; x++) {
-        const int32_t s_fixed = rectangle_sample_coord(s_accumulated, 0u, 0u,
-                                                       work->texture_coord_shift);
-        const int32_t t_fixed = rectangle_sample_coord(t_accumulated, 0u, 0u,
-                                                       work->texture_coord_shift);
+        const uint32_t index = (uint32_t)(x - work->x_begin);
+        const int32_t s_fixed = rectangle_sample_coord(work->s_fixed,
+            work->dsdx_fixed, index, work->texture_coord_shift,
+            work->texture_step_shift);
+        const int32_t t_fixed = rectangle_sample_coord(work->t_fixed,
+            work->dtdx_fixed, index, work->texture_coord_shift,
+            work->texture_step_shift);
         rdp_color texel;
         if (!tmem_sample_color_fixed5(primitive->tmem, &primitive->texture,
                                       s_fixed, t_fixed, &texel)) {
-            s_accumulated += work->dsdx_fixed;
-            t_accumulated += work->dtdx_fixed;
             continue;
         }
 
@@ -1095,8 +1157,6 @@ sr_result pipeline_render_copy_rectangle_span(sr_memory *memory,
                                                              texel);
             if (result != SR_OK) return result;
         }
-        s_accumulated += work->dsdx_fixed;
-        t_accumulated += work->dtdx_fixed;
     }
     return SR_OK;
 }

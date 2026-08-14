@@ -4,16 +4,29 @@
 
 #include "../../core/rdp_commands.h"
 #include "../../core/sr.h"
+#include "../../core/sr_scale.h"
+#include "../../core/sr_threads.h"
+#include "../sr_config.h"
 #include "../../present/sr_present.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define PJ64_MAX_FRAME_WIDTH 800u
-#define PJ64_MAX_FRAME_HEIGHT 600u
+/* The scanout buffer carries one pixel per sample, so these bounds have to
+ * follow the internal resolution or a scaled frame is rejected and nothing is
+ * presented. The display size the frame maps to is unaffected. */
+/* Sized for the largest scale selectable at runtime, not the build default. */
+#define PJ64_MAX_FRAME_WIDTH (800u * SR_SCALE_MAX)
+#define PJ64_MAX_FRAME_HEIGHT (600u * SR_SCALE_MAX)
 
 static GFX_INFO g_gfx;
+/*
+ * Renderer options, read once per ROM from softrdp.ini beside this DLL. The
+ * defaults stand in until then, so a missing or unreadable file still runs.
+ */
+static uint32_t g_scale = SR_CONFIG_DEFAULT_SCALE;
+static bool g_threaded = SR_CONFIG_DEFAULT_THREADED;
 static sr_context *g_context;
 static sr_present g_present;
 static sr_rgba8 *g_frame_pixels;
@@ -190,6 +203,8 @@ static sr_host_interface make_host_interface(GFX_INFO *gfx)
     sr_host_interface host;
     memset(&host, 0, sizeof(host));
 
+    host.scale = g_scale;
+    host.threaded = g_threaded;
     host.rdram = gfx->RDRAM;
 #ifdef _WIN32
     {
@@ -265,6 +280,74 @@ static void ensure_window_size(HWND hwnd)
     (void)hwnd;
 #endif
 }
+
+/*
+ * Configuration: a plain ini beside the DLL, no dialog.
+ *
+ * GetPrivateProfile* is the API Project64 plugins conventionally use and needs
+ * no parser of our own. The path is resolved from THIS module rather than the
+ * working directory, which the emulator is free to change; passing a bare file
+ * name would read whatever happened to sit next to the exe.
+ */
+static void config_path(char *out, size_t size)
+{
+    HMODULE module = NULL;
+    out[0] = '\0';
+    /* Address inside this DLL -> this DLL's handle, without needing DllMain.
+     * UNCHANGED_REFCOUNT because we are not keeping the handle. */
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)(const void *)&config_path, &module))
+        return;
+    const DWORD length = GetModuleFileNameA(module, out, (DWORD)size);
+    if (length == 0u || length >= size) {
+        out[0] = '\0';
+        return;
+    }
+    char *const slash = strrchr(out, '\\');
+    if (!slash) {
+        out[0] = '\0';
+        return;
+    }
+    slash[1] = '\0';
+    if (strlen(out) + sizeof("softrdp.ini") > size) {
+        out[0] = '\0';
+        return;
+    }
+    strcat(out, "softrdp.ini");
+}
+
+/*
+ * Read the options, writing the file with its defaults when it is absent so it
+ * documents itself rather than requiring the keys to be known in advance.
+ */
+static void load_config(void)
+{
+    const sr_plugin_config defaults = sr_config_defaults();
+    g_threaded = defaults.threaded;
+    g_scale = defaults.scale;
+
+    char path[MAX_PATH];
+    config_path(path, sizeof(path));
+    if (path[0] == '\0') return;
+
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        char value[16];
+        sprintf(value, "%u", defaults.threaded ? 1u : 0u);
+        WritePrivateProfileStringA(SR_CONFIG_SECTION, SR_CONFIG_KEY_THREADED,
+                                   value, path);
+        sprintf(value, "%u", defaults.scale);
+        WritePrivateProfileStringA(SR_CONFIG_SECTION, SR_CONFIG_KEY_SCALE,
+                                   value, path);
+    }
+
+    g_threaded = GetPrivateProfileIntA(SR_CONFIG_SECTION, SR_CONFIG_KEY_THREADED,
+                                       defaults.threaded ? 1 : 0, path) != 0;
+    g_scale = sr_config_clamp_scale(
+        GetPrivateProfileIntA(SR_CONFIG_SECTION, SR_CONFIG_KEY_SCALE,
+                              (INT)defaults.scale, path));
+}
+
 static bool start_runtime(void)
 {
     sr_host_interface host;
@@ -273,9 +356,18 @@ static bool start_runtime(void)
         return true;
     }
 
+    /*
+     * Per ROM, not per DLL load: Project64 keeps the plugin loaded between ROM
+     * loads, so reading here means editing the ini and reloading the ROM is
+     * enough - no emulator restart.
+     */
+    load_config();
+
     ensure_window_size(g_gfx.hWnd);
 
     pj64_log_open();
+    pj64_log_printf("config scale=%ux threaded=%s", g_scale,
+                      g_threaded ? "on" : "off");
     pj64_log_printf("RomOpen/start_runtime hwnd=%p swapped=%d rdram=%p dmem=%p",
                       (void *)g_gfx.hWnd,
                       g_gfx.MemoryBswaped ? 1 : 0,
@@ -317,9 +409,6 @@ static bool start_runtime(void)
 
 static void stop_runtime(void)
 {
-    if (g_fullscreen) {
-        ChangeWindow();
-    }
     pj64_dump_detach();
     if (g_runtime_started || pj64_log_is_open()) {
         pj64_log_printf("stop_runtime rdp_calls=%u update_calls=%u uploaded_frames=%u",
@@ -336,6 +425,14 @@ static void stop_runtime(void)
     g_process_dlist_calls = 0;
     g_update_screen_calls = 0;
     g_uploaded_frames = 0;
+
+    /*
+     * The pool is process-wide and its width is fixed once created, so without
+     * this a changed Threaded setting would not take effect until the emulator
+     * restarted. It is also required for safety: the workers run code in this
+     * library, and leaving them alive across an unload crashes.
+     */
+    sr_threads_shutdown();
 
     pj64_log_close();
 }
@@ -584,6 +681,21 @@ void PJ64_CALL UpdateScreen(void)
     fb.stride_pixels = g_frame_width;
 
     result = sr_update_screen(g_context, &fb);
+
+#if SOFTRDP_ENABLE_LOG
+    /* Whether scanout found the buffer the VI is pointing at. Above scale 1 a
+     * frame comes from a rendered surface or not at all, so origin, found and
+     * the last bound colour image together say why a frame is black. */
+    if (PJ64_LOG_ENABLED && log_sample_u32(g_update_screen_calls, 32u, 600u)) {
+        const sr_debug_stats st = sr_get_debug_stats(g_context);
+        pj64_log_printf("scanout call=%u origin=%06x state=%u size=%ux%u "
+                        "bound_color=%06x bound_depth=%06x result=%d valid=%d display=%d",
+                        g_update_screen_calls, st.scanout_origin, st.scanout_state,
+                        st.scanout_width, st.scanout_height,
+                        st.surface_color_address, st.surface_depth_address,
+                        (int)result, fb.valid ? 1 : 0, vi_info.display ? 1 : 0);
+    }
+#endif
 
     if (result == SR_OK && fb.valid && vi_info.display) {
 #if SOFTRDP_ENABLE_LOG

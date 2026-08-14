@@ -32,6 +32,13 @@ static uint16_t compile_depth_delta(const rdp_depth_state *depth,
     if (depth->source_primitive) {
         value = depth->primitive_delta_z;
     } else {
+        /* Deliberately the hardware derivatives, not the per-raster-step ones
+         * the interpolation uses. This value is the RDP's depth-comparison
+         * tolerance and is stored in the frame buffer, so scaling it changes
+         * how coplanar surfaces and decals resolve - for sample 0 as well,
+         * which is supposed to reproduce the hardware-resolution result.
+         * Measured on a real frame: scaling it doubles the deviation from the
+         * scale-1 image (5.75% of pixels against 2.92%). */
         const uint32_t dx = (uint32_t)triangle->depth.dzdx >> 16;
         const uint32_t dy = (uint32_t)triangle->depth.dzdy >> 16;
         const uint32_t abs_dx = (dx & 0x8000u) ? (~dx & 0x7fffu) : dx;

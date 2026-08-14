@@ -13,10 +13,17 @@ static int32_t interpolate_attribute(const raster_decoded_triangle *decoded,
 {
     const bool sign_dxhdy = decoded->position.dxhdy < 0;
     const bool do_offset = sign_dxhdy == decoded->position.flip;
-    const int y_base = decoded->position.yh >> 2;
+    /* Both of these model hardware quantisations, so they snap at hardware
+     * precision and the result is carried back into raster units. Snapping the
+     * scaled value directly quantises to a fraction of a scanline and shifts
+     * every attribute by a raster row for half of all triangles. */
+    const int y_base = sr_shift_scaled(decoded->position.yh, 2u);
     const int dy = y - y_base;
-    const int ldflag = do_offset ? 3 : 0;
-    const int subpixel_steps = (y << 2) + ldflag - (decoded->position.yh & ~3);
+    /* The offset latches the varyings at the last sub-row of the HARDWARE
+     * scanline, so the count of sub-rows scales with the resolution. */
+    const int ldflag = do_offset ? sr_hardware_subrows(3) : 0;
+    const int subpixel_steps = (y << 2) + ldflag -
+                               sr_snap_scaled(decoded->position.yh, 2u);
     /* The edge walker advances X at quarter-pixel precision and truncates the
      * slope on every step. A direct dy*dxhdy reconstruction can cross a texel
      * boundary even when the covered pixels are otherwise identical. */
@@ -25,6 +32,9 @@ static int32_t interpolate_attribute(const raster_decoded_triangle *decoded,
     int32_t diff = 0;
 
     if (do_offset) {
+        /* Three quarters of a HARDWARE scanline, and deliberately not scaled.
+         * The offset it corrects for is expressed in the x nudge above, which
+         * is scaled instead; scaling both would apply it twice. */
         const int32_t ddeh = dde & ~0x1ff;
         const int32_t ddyh = ddy & ~0x1ff;
         diff = ddeh - (ddeh >> 2) - ddyh + (ddyh >> 2);
@@ -32,9 +42,15 @@ static int32_t interpolate_attribute(const raster_decoded_triangle *decoded,
 
     const int base_x = (int)(xh >> 16);
     const int xfrac = (int)((xh >> 8) & 0xff);
-    int64_t value = (int64_t)base + (int64_t)dde * dy;
-    value = ((value & ~0x1ffll) + diff - (int64_t)xfrac * ((ddx >> 8) & ~1)) & ~0x3ffll;
-    value += (int64_t)(ddx & ~0x1f) * (int64_t)(x - base_x);
+    /* dy and (x - base_x) count raster steps, which are fractions of the
+     * hardware step these derivatives describe. sr_scaled_steps keeps the whole
+     * hardware steps at full precision instead of halving the derivative up
+     * front and losing a bit on every one of them. xfrac is a fraction of a
+     * raster pixel, so its correction uses the per-raster-step derivative. */
+    int64_t value = (int64_t)base + sr_scaled_steps(dde, dy);
+    value = ((value & ~0x1ffll) + diff -
+             (int64_t)xfrac * ((sr_scaled_derivative(ddx) >> 8) & ~1)) & ~0x3ffll;
+    value += sr_scaled_steps(ddx & ~0x1f, (int64_t)(x - base_x));
     if (value < INT32_MIN) {
         return INT32_MIN;
     }

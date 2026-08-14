@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#if SOFTRDP_SCALE == 1
 /* The destination is 32-bit aligned before entering this loop. Keeping the
  * loop as one restrict-qualified repeated store lets the compiler vectorize
  * it without understanding RDRAM byte swapping or pixel formats. */
@@ -120,21 +121,58 @@ static bool fill_rect_32(sr_memory *memory, const rdp_framebuffer_state *state,
     return true;
 }
 
+#endif /* SOFTRDP_SCALE == 1 */
+
+#if SOFTRDP_SCALE > 1
+/*
+ * Scaled fill. The run-length paths above write one hardware pixel per store
+ * and cannot express the samples, so above scale 1 the rectangle is walked in
+ * raster coordinates and each sample is filled in its own right. Fill is a
+ * whole-buffer operation once a frame rather than a per-primitive one, so this
+ * is not the loop that decides frame time.
+ */
+static sr_result fill_rect_samples(sr_memory *memory,
+                                   const rdp_framebuffer_state *state,
+                                   uint32_t x0, uint32_t y0, uint32_t x1,
+                                   uint32_t y1, uint32_t offset, uint32_t stride)
+{
+    for (uint32_t y = y0; y <= y1; y++) {
+        if ((y % stride) != offset) continue;
+        for (uint32_t x = x0; x <= x1; x++) {
+            const sr_result result = framebuffer_write_fill_pixel(memory, state, x, y);
+            if (result != SR_OK) return result;
+        }
+    }
+    return SR_OK;
+}
+#endif
+
 sr_result framebuffer_fill_rect(sr_memory *memory, const rdp_framebuffer_state *state,
                                 uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
                                 uint32_t worker_offset, uint32_t worker_stride)
 {
-    if (!memory || !state || !memory->rdram || state->color_image.width == 0)
+    if (!memory || !state || state->color_image.width == 0)
         return SR_ERROR_INVALID_ARGUMENT;
+#if SOFTRDP_SCALE == 1
+    if (!memory->rdram) return SR_ERROR_INVALID_ARGUMENT;
+#endif
     /* Scanline ownership keys on the absolute line, matching every other render
      * path, so workers fill disjoint lines instead of each filling the whole
      * rectangle. */
     if (worker_stride == 0u) worker_stride = 1u;
-    if (x1 < x0 || y1 < y0 || x0 >= state->color_image.width) return SR_OK;
-    if (x1 >= state->color_image.width) x1 = state->color_image.width - 1u;
-
     if (state->color_image.size < RDP_SIZE_8BPP ||
         state->color_image.size > RDP_SIZE_32BPP) return SR_ERROR_UNSUPPORTED;
+
+    /* The clamp is on the raster grid, which is where the rectangle now is. */
+    const uint32_t raster_width =
+        (uint32_t)sr_pixel_to_raster((int32_t)state->color_image.width);
+    if (x1 < x0 || y1 < y0 || x0 >= raster_width) return SR_OK;
+    if (x1 >= raster_width) x1 = raster_width - 1u;
+
+#if SOFTRDP_SCALE > 1
+    return fill_rect_samples(memory, state, x0, y0, x1, y1, worker_offset,
+                             worker_stride);
+#else
     const uint32_t bytes_per_pixel = 1u << (state->color_image.size - 1u);
     const uint64_t first_pixel = (uint64_t)y0 * state->color_image.width + x0;
     const uint64_t last_pixel = (uint64_t)y1 * state->color_image.width + x1;
@@ -157,4 +195,5 @@ sr_result framebuffer_fill_rect(sr_memory *memory, const rdp_framebuffer_state *
     default: return SR_ERROR_UNSUPPORTED;
     }
     return SR_OK;
+#endif
 }
