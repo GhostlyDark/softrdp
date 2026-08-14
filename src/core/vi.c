@@ -57,7 +57,12 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
     if (!vi || !memory || !memory->rdram) return;
 
     const uint32_t type = vi->control & VI_TYPE_MASK;
-    const uint32_t origin = (vi->origin & 0x00ffffffu) & (memory->rdram_size - 1u);
+    /* Aligned to the pixel size, like the color image: scanout indexes whole
+     * pixels, and the aligned base is what lets the per-pixel fetch skip the
+     * end-of-RDRAM check. */
+    const uint32_t origin_align = (vi->control & VI_TYPE_MASK) == VI_TYPE_RGBA8888 ? 3u : 1u;
+    const uint32_t origin = ((vi->origin & 0x00ffffffu) & (memory->rdram_size - 1u)) &
+                            ~origin_align;
     const uint32_t source_stride = vi->width & 0xfffu;
     const uint32_t x_add = vi->x_scale & 0xfffu;
     const uint32_t y_add = vi->y_scale & 0xfffu;

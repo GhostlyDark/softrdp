@@ -117,7 +117,9 @@ static inline bool write_fill_pixel_16(sr_memory *memory, const rdp_framebuffer_
 static inline bool write_fill_pixel_32(sr_memory *memory, const rdp_framebuffer_state *state, uint32_t x, uint32_t y)
 {
     const uint32_t pixel = y * state->color_image.width + x;
-    return sr_memory_write_be32(memory, state->color_image.address + pixel * 4u, state->fill_color);
+    sr_memory_write_be32_fast(memory,
+        mask_addr(memory, state->color_image.address + pixel * 4u), state->fill_color);
+    return true;
 }
 
 static inline sr_result framebuffer_write_rgba5551(sr_memory *memory, const rdp_framebuffer_state *state, uint32_t x, uint32_t y, uint16_t texel)
@@ -136,7 +138,9 @@ static inline sr_result framebuffer_write_rgba5551(sr_memory *memory, const rdp_
                                    state->color_image.address + pixel * 2u, texel);
         return SR_OK;
     case RDP_SIZE_32BPP:
-        sr_memory_write_be32(memory, state->color_image.address + pixel * 4u, pipeline_color_to_rgba8888(pipeline_rgba5551_to_color(texel)));
+        sr_memory_write_be32_fast(memory,
+            mask_addr(memory, state->color_image.address + pixel * 4u),
+            pipeline_color_to_rgba8888(pipeline_rgba5551_to_color(texel)));
         return SR_OK;
     default:
         return SR_ERROR_UNSUPPORTED;
@@ -160,7 +164,9 @@ static inline sr_result framebuffer_write_color(sr_memory *memory, const rdp_fra
                                    pipeline_color_to_rgba5551(color));
         return SR_OK;
     case RDP_SIZE_32BPP:
-        sr_memory_write_be32(memory, state->color_image.address + pixel * 4u, pipeline_color_to_rgba8888(color));
+        sr_memory_write_be32_fast(memory,
+            mask_addr(memory, state->color_image.address + pixel * 4u),
+            pipeline_color_to_rgba8888(color));
         return SR_OK;
     default:
         return SR_ERROR_UNSUPPORTED;
@@ -189,7 +195,8 @@ static inline sr_result framebuffer_read_color(sr_memory *memory, const rdp_fram
     }
     if (state->color_image.size == RDP_SIZE_32BPP) {
         uint32_t value = 0;
-        sr_memory_read_be32(memory, state->color_image.address + pixel * 4u, &value);
+        value = sr_memory_read_be32_fast(memory,
+            mask_addr(memory, state->color_image.address + pixel * 4u));
         *color = (rdp_color){ (uint8_t)(value >> 24), (uint8_t)(value >> 16),
                               (uint8_t)(value >> 8), (uint8_t)value & 0xe0u };
         return SR_OK;

@@ -85,6 +85,7 @@ void pipeline_compile_framebuffer(rdp_framebuffer_state *framebuffer,
     framebuffer->fill_color = registers->fill_color;
     framebuffer->bytes_per_pixel = registers->color_image.size == RDP_SIZE_32BPP ? 4u :
                                    registers->color_image.size == RDP_SIZE_16BPP ? 2u : 1u;
+    framebuffer->color_image.address &= ~(uint32_t)(framebuffer->bytes_per_pixel - 1u);
 }
 
 static void pipeline_compile_texture(rdp_texture_sample_state *texture,

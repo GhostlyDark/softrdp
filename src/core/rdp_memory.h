@@ -77,11 +77,45 @@ static inline bool sr_memory_read_be16(const sr_memory *mem, uint32_t addr, uint
     return true;
 }
 
+/*
+ * mask_addr() bounds the first byte of an access; a 32-bit one touches four.
+ * An address in the last three bytes of RDRAM therefore reads or writes past
+ * the end - which is exactly what a texture load from the top of memory does.
+ * The 8- and 16-bit accessors are safe on their own: their ^3 and ^2 keep the
+ * access inside the aligned word the masked address already lands in.
+ *
+ * RDRAM wraps, so the bytes that fall off the end come from the start rather
+ * than being clamped. The byte order below reproduces the native load in the
+ * aligned path, which this renderer's x86 target makes little-endian.
+ */
+static inline bool sr_addr32_crosses_end(const sr_memory *mem, uint32_t addr)
+{
+    return addr + 4u > mem->rdram_size;
+}
+
+static inline uint32_t sr_read32_wrapped(const sr_memory *mem, uint32_t addr)
+{
+    return (uint32_t)mem->rdram[mask_addr(mem, addr)] |
+           ((uint32_t)mem->rdram[mask_addr(mem, addr + 1u)] << 8) |
+           ((uint32_t)mem->rdram[mask_addr(mem, addr + 2u)] << 16) |
+           ((uint32_t)mem->rdram[mask_addr(mem, addr + 3u)] << 24);
+}
+
+static inline void sr_write32_wrapped(sr_memory *mem, uint32_t addr, uint32_t value)
+{
+    mem->rdram[mask_addr(mem, addr)] = (uint8_t)value;
+    mem->rdram[mask_addr(mem, addr + 1u)] = (uint8_t)(value >> 8);
+    mem->rdram[mask_addr(mem, addr + 2u)] = (uint8_t)(value >> 16);
+    mem->rdram[mask_addr(mem, addr + 3u)] = (uint8_t)(value >> 24);
+}
+
 static inline bool sr_memory_read_be32(const sr_memory *mem, uint32_t addr, uint32_t *value)
 {
     if (!mem || !mem->rdram || !value) return false;
     addr = mask_addr(mem, addr);
-    *value = *(const uint32_t *)(const void *)&mem->rdram[addr];
+    *value = sr_addr32_crosses_end(mem, addr)
+        ? sr_read32_wrapped(mem, addr)
+        : *(const uint32_t *)(const void *)&mem->rdram[addr];
     return true;
 }
 
@@ -105,7 +139,11 @@ static inline bool sr_memory_write_be32(sr_memory *mem, uint32_t addr, uint32_t 
 {
     if (!mem || !mem->rdram) return false;
     addr = mask_addr(mem, addr);
-    *(uint32_t *)(void *)&mem->rdram[addr] = value;
+    if (sr_addr32_crosses_end(mem, addr)) {
+        sr_write32_wrapped(mem, addr, value);
+    } else {
+        *(uint32_t *)(void *)&mem->rdram[addr] = value;
+    }
     return true;
 }
 
@@ -120,6 +158,13 @@ static inline uint16_t sr_memory_read_be16_fast(const sr_memory *mem, uint32_t a
     return *(const uint16_t *)(const void *)&mem->rdram[addr ^ 2u];
 }
 
+/*
+ * Requires a four-byte aligned address, which every caller has by construction:
+ * both the color image and the VI origin are aligned to their pixel size where
+ * they are latched, so base + pixel * 4 cannot straddle the end of RDRAM. That
+ * makes the bounds check the general accessors need unnecessary here, which
+ * matters because these run once per pixel.
+ */
 static inline uint32_t sr_memory_read_be32_fast(const sr_memory *mem, uint32_t addr)
 {
     return *(const uint32_t *)(const void *)&mem->rdram[addr];
@@ -135,6 +180,7 @@ static inline void sr_memory_write_be16_fast(sr_memory *mem, uint32_t addr, uint
     *(uint16_t *)(void *)&mem->rdram[addr ^ 2u] = value;
 }
 
+/* Aligned, like sr_memory_read_be32_fast. */
 static inline void sr_memory_write_be32_fast(sr_memory *mem, uint32_t addr, uint32_t value)
 {
     *(uint32_t *)(void *)&mem->rdram[addr] = value;
