@@ -20,12 +20,11 @@ static uint8_t dither_component(uint8_t value, uint8_t threshold)
 }
 
 static rdp_color dither_rgb(rdp_color color, uint8_t mode, uint32_t x, uint32_t y,
-                            uint32_t primitive)
+                            uint32_t noise)
 {
     if (mode == 3u) return color;
     const uint32_t index = ((y & 3u) << 2) | (x & 3u);
     if (mode == 2u) {
-        const uint32_t noise = rdp_pixel_noise(x, y, primitive);
         color.r = dither_component(color.r, (uint8_t)(noise & 7u));
         color.g = dither_component(color.g, (uint8_t)((noise >> 3) & 7u));
         color.b = dither_component(color.b, (uint8_t)((noise >> 6) & 7u));
@@ -40,13 +39,13 @@ static rdp_color dither_rgb(rdp_color color, uint8_t mode, uint32_t x, uint32_t 
 }
 
 /* Both the final alpha and the two-cycle alpha-compare reference are biased by
- * the same per-pixel value, so it lives in one place. The noise source is a
- * pure function of the pixel, which is why calling this twice for one fragment
- * is free of side effects. */
-static uint32_t alpha_dither_value(const uint8_t *matrix, bool invert, bool noise,
-                                   uint32_t x, uint32_t y, uint32_t primitive)
+ * the same per-pixel value, so it lives in one place. Mode 2 takes its three
+ * bits from the packet's hash rather than deriving one. */
+static uint32_t alpha_dither_value(const uint8_t *matrix, bool invert,
+                                   bool use_noise, uint32_t noise,
+                                   uint32_t x, uint32_t y)
 {
-    if (noise) return rdp_pixel_noise(x, y, primitive) & 7u;
+    if (use_noise) return noise & 7u;
     if (!matrix) return 0u;
     const uint32_t value = matrix[((y & 3u) << 2) | (x & 3u)];
     return invert ? (~value & 7u) : value;
@@ -129,7 +128,7 @@ static SR_ALWAYS_INLINE sr_result finish_color_lanes(sr_memory *memory,
             primitive->framebuffer.color_image.width + packet->x[lane];
         if (size == RDP_SIZE_16BPP)
             pixel = dither_rgb(pixel, state->rgb_dither, packet->x[lane], packet->y,
-                               primitive->color.primitive_counter);
+                               packet->noise[lane]);
         const sr_result write_result = framebuffer_write_color_address(
             memory, size, packet->color_address[lane], pixel_index, pixel);
         if (write_result != SR_OK) return write_result;
@@ -160,7 +159,6 @@ sr_result fragment_finish_packet(sr_memory *memory,
                                                        : dither_matrix_magic;
         alpha_dither_invert = state->alpha_dither == 1u;
     }
-    const uint32_t primitive_counter = primitive->color.primitive_counter;
     const bool two_cycle_compare = state->blend.alpha_compare &&
                                    state->blend.cycle_count == 2u;
 
@@ -186,7 +184,7 @@ sr_result fragment_finish_packet(sr_memory *memory,
             } else {
                 compare_reference += alpha_dither_value(
                     alpha_dither_matrix, alpha_dither_invert, alpha_dither_noise,
-                    packet->x[lane], packet->y, primitive_counter);
+                    packet->noise[lane], packet->x[lane], packet->y);
                 if (compare_reference & 0x100u) compare_reference = 0xffu;
             }
         }
@@ -213,7 +211,7 @@ sr_result fragment_finish_packet(sr_memory *memory,
         } else if (alpha_dither_matrix || alpha_dither_noise) {
             const uint32_t adith = alpha_dither_value(
                 alpha_dither_matrix, alpha_dither_invert, alpha_dither_noise,
-                packet->x[lane], packet->y, primitive_counter);
+                packet->noise[lane], packet->x[lane], packet->y);
             const uint32_t dithered = (uint32_t)packet->alpha[lane] + adith;
             packet->alpha[lane] = dithered > 0xffu ? 0xffu : (uint16_t)dithered;
         }
@@ -221,8 +219,7 @@ sr_result fragment_finish_packet(sr_memory *memory,
             /* The alpha-compare threshold is normally the blend colour alpha, but
              * dithered alpha compare replaces it with a per-pixel noise value. */
             const uint8_t threshold = state->blend.alpha_compare_dither
-                ? (uint8_t)(rdp_pixel_noise(packet->x[lane], packet->y,
-                                            primitive_counter) & 0xffu)
+                ? (uint8_t)(packet->noise[lane] & 0xffu)
                 : state->blend.blend_color.a;
             if ((two_cycle_compare ? compare_reference : packet->alpha[lane]) < threshold)
                 active &= (uint16_t)~bit;

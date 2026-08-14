@@ -308,15 +308,13 @@ static inline __m256i simd_load_source(uint32_t source,
     case RDP_COMBINER_K4: return _mm256_set1_epi32(state->convert_k4);
     case RDP_COMBINER_K5: return _mm256_set1_epi32(state->convert_k5);
     case RDP_COMBINER_NOISE: {
-        /* Noise is a rare combiner input, so fill the eight lanes scalar rather
-         * than vectorizing the hash. Padded lanes read in-range packet data. */
-        int32_t lanes[8];
-        for (uint32_t lane = 0; lane < 8u; lane++) {
-            const uint16_t n = rdp_pixel_noise(packet->x[offset + lane], packet->y,
-                                               state->primitive_counter);
-            lanes[lane] = (int32_t)(((uint32_t)(n & 7u) << 6) | 0x20u);
-        }
-        return _mm256_loadu_si256((const __m256i *)lanes);
+        /* The hash itself was computed once for the packet; this loads it and
+         * takes the three bits the combiner uses. Doing it here rather than in
+         * the fill keeps one representation in the packet for every consumer. */
+        const __m256i raw = load_extend_8(&packet->noise[offset]);
+        return _mm256_or_si256(
+            _mm256_slli_epi32(_mm256_and_si256(raw, _mm256_set1_epi32(7)), 6),
+            _mm256_set1_epi32(0x20));
     }
     case RDP_COMBINER_ONE: return _mm256_set1_epi32(0x100);
     default: return _mm256_setzero_si256();
@@ -378,6 +376,19 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
     if (!state || !packet) return;
     
     uint32_t count = packet->count;
+
+    /* One hash per pixel, ahead of every consumer. The combiner reads it below,
+     * the fragment stage reads it after -- all with the same arguments, so
+     * computing it per consumer was recomputing the same number. This loop has
+     * nothing but arithmetic in it and vectorizes; the fragment stage's own
+     * loop, which reads and writes the framebuffer, does not. */
+    if (state->needs_noise) {
+        for (uint32_t lane = 0; lane < count; lane++) {
+            packet->noise[lane] = rdp_pixel_noise(packet->x[lane], packet->y,
+                                                  state->primitive_counter);
+        }
+    }
+
     uint32_t chunks = count >> 3;
     const uint32_t remainder = count & 7u;
     if (remainder >= 4u) {
@@ -389,6 +400,7 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
                 packet->texel1[component][lane] = 0u;
             }
             packet->lod_fraction[lane] = 0u;
+            packet->noise[lane] = 0u;
         }
         chunks++;
     }
@@ -442,8 +454,7 @@ void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
             .primitive_lod_fraction = state->primitive_lod_fraction,
             .k4 = (uint16_t)state->convert_k4,
             .k5 = (uint16_t)state->convert_k5,
-            .noise = (uint16_t)(((uint32_t)(rdp_pixel_noise(packet->x[lane], packet->y,
-                state->primitive_counter) & 7u) << 6) | 0x20u)
+            .noise = (uint16_t)(((uint32_t)(packet->noise[lane] & 7u) << 6) | 0x20u)
         };
         combiner_value combined_value = {0, 0, 0, 0};
         if (state->two_cycle) {

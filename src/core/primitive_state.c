@@ -18,6 +18,7 @@ static uint8_t pipeline_combiner_cycle_mask(const rdp_combiner_cycle *cycle)
         case RDP_COMBINER_SHADE_RGB:
         case RDP_COMBINER_SHADE_ALPHA: mask |= RDP_COMBINER_INPUT_SHADE; break;
         case RDP_COMBINER_LOD_FRACTION: mask |= RDP_COMBINER_INPUT_LOD_FRACTION; break;
+        case RDP_COMBINER_NOISE: mask |= RDP_COMBINER_INPUT_NOISE; break;
         default: break;
         }
     }
@@ -226,6 +227,15 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
     primitive->fragment.coverage_dest = registers->other_modes.coverage_dest;
     primitive->fragment.rgb_dither = registers->other_modes.rgb_dither;
     primitive->fragment.alpha_dither = registers->other_modes.alpha_dither;
+    /* Dither mode 2 is the noise mode for both channels, and a dithered alpha
+     * compare draws its threshold from the same hash. Any of them makes the
+     * packet stage fill it; none of them leaves the field untouched. */
+    primitive->color.needs_noise =
+        (active_combiner_inputs & RDP_COMBINER_INPUT_NOISE) != 0u ||
+        registers->other_modes.rgb_dither == 2u ||
+        registers->other_modes.alpha_dither == 2u ||
+        (registers->other_modes.alpha_compare &&
+         registers->other_modes.alpha_compare_dither);
     primitive->tmem = tmem;
 }
 

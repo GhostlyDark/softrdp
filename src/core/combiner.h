@@ -49,6 +49,10 @@ typedef struct rdp_fragment_block {
     uint16_t texel1[4][RDP_PACKET_LANES];
     uint16_t color[4][RDP_PACKET_LANES];
     uint16_t lod_fraction[RDP_PACKET_LANES];
+    /* The raw per-pixel hash, filled once when anything needs it. The combiner
+     * input, both dither modes and the dithered alpha-compare threshold all
+     * derive from this one value and only differ in which bits they take. */
+    uint16_t noise[RDP_PACKET_LANES];
     uint16_t alpha[RDP_PACKET_LANES];
     /* Clamped cycle-0 alpha, written only in two-cycle mode. Alpha compare
      * reads the first cycle's alpha, not the combiner's final one, so the two

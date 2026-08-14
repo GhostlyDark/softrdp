@@ -122,7 +122,8 @@ enum {
     RDP_COMBINER_INPUT_TEXEL0 = 1u << 0,
     RDP_COMBINER_INPUT_TEXEL1 = 1u << 1,
     RDP_COMBINER_INPUT_SHADE = 1u << 2,
-    RDP_COMBINER_INPUT_LOD_FRACTION = 1u << 3
+    RDP_COMBINER_INPUT_LOD_FRACTION = 1u << 3,
+    RDP_COMBINER_INPUT_NOISE = 1u << 4
 };
 
 typedef struct rdp_combiner_program {
@@ -287,6 +288,9 @@ typedef struct rdp_color_pipeline_state {
     bool needs_texel1;
     bool needs_shade;
     bool needs_lod_fraction;
+    /* Covers every consumer of the per-pixel hash, not just the combiner input:
+     * the dither modes in the fragment stage read the same value. */
+    bool needs_noise;
     int32_t convert_k4;
     int32_t convert_k5;
     uint32_t primitive_counter;
