@@ -248,26 +248,45 @@ typedef struct vi_aa_texel {
     uint8_t coverage;
 } vi_aa_texel;
 
+/*
+ * One AA tap, addressed in RASTER coordinates.
+ *
+ * The filter runs on the sample grid, so a neighbour is one SAMPLE away rather
+ * than one hardware pixel - parallel-rdp does the same by scaling the VI's
+ * max_x/max_y up before it builds the AA image, which puts its whole post chain
+ * on the upscaled grid. The address still comes from the hardware pixel that
+ * contains the sample; sr_sample_of picks which of its samples to read.
+ *
+ * Signed, because taps step off the left edge and above the first row. The
+ * arithmetic shift floors into the previous hardware pixel, and mask_addr wraps
+ * the result - RDRAM wraps too, and the pixel that lands there is the one the
+ * hardware would read. At scale 1 this is exactly the old linear arithmetic:
+ * the shifts vanish and the sample folds to 0.
+ */
 static inline vi_aa_texel vi_fetch_texel(const vi_scanout_plan *plan,
                                          const sr_memory *memory,
-                                         uint32_t pixel)
+                                         int32_t raster_x, int32_t raster_y)
 {
+    const int32_t pixel_x = raster_x >> SR_SCALE_LOG2;
+    const int32_t pixel_y = raster_y >> SR_SCALE_LOG2;
+    const uint32_t pixel =
+        (uint32_t)(pixel_y * (int32_t)plan->source_stride + pixel_x);
+    const uint32_t sample =
+        sr_sample_of((uint32_t)raster_x, (uint32_t)raster_y);
+
     vi_aa_texel texel;
     if (plan->bytes_per_pixel == 2u) {
-        /* Neighbours of the first and last row reach outside the region the
-         * plan validated, so wrap explicitly. RDRAM wraps too, and the pixel
-         * that lands there is the one the hardware would read. */
         const uint32_t address = mask_addr(memory, plan->origin + pixel * 2u);
-        const uint16_t raw = sr_memory_read_be16_fast(memory, address);
+        const uint16_t raw = sr_memory_read_be16_sample(memory, address, sample);
         const sr_rgba8 color = vi_rgba5551_table[raw];
         texel.r = color.r;
         texel.g = color.g;
         texel.b = color.b;
         texel.coverage = (uint8_t)(((raw & 1u) << 2) |
-            sr_memory_read_hidden_fast(memory, address, raw));
+            sr_memory_read_hidden_sample(memory, address, raw, sample));
     } else {
         const uint32_t address = mask_addr(memory, plan->origin + pixel * 4u);
-        const uint32_t raw = sr_memory_read_be32_fast(memory, address);
+        const uint32_t raw = sr_memory_read_be32_sample(memory, address, sample);
         texel.r = (uint8_t)(raw >> 24);
         texel.g = (uint8_t)(raw >> 16);
         texel.b = (uint8_t)(raw >> 8);
@@ -305,23 +324,22 @@ static inline void vi_aa_fold(vi_aa_texel neighbour, uint8_t lo[3], uint8_t hi[3
  * they are unfiltered regardless of how far the row has progressed.
  */
 static void vi_filter_pixel(const vi_scanout_plan *plan, const sr_memory *memory,
-                            uint32_t pixel, uint32_t coverage,
+                            int32_t raster_x, int32_t raster_y, uint32_t coverage,
                             sr_rgba8 *restrict out)
 {
-    const uint32_t stride = plan->source_stride;
     const uint8_t centre[3] = { out->r, out->g, out->b };
     uint8_t lo[3] = { centre[0], centre[1], centre[2] };
     uint8_t hi[3] = { centre[0], centre[1], centre[2] };
     uint8_t second_lo[3] = { centre[0], centre[1], centre[2] };
     uint8_t second_hi[3] = { centre[0], centre[1], centre[2] };
 
-    const uint32_t neighbours[6] = {
-        pixel - stride - 1u, pixel - stride + 1u,   /* left up, right up */
-        pixel - 2u,          pixel + 2u,            /* two out, not one  */
-        pixel + stride - 1u, pixel + stride + 1u    /* left down, right down */
-    };
+    /* The same six taps the hardware reads, now one sample apart rather than
+     * one pixel: left/right up, two out horizontally, left/right down. */
+    static const int32_t tap_x[6] = { -1, +1, -2, +2, -1, +1 };
+    static const int32_t tap_y[6] = { -1, -1,  0,  0, +1, +1 };
     for (uint32_t i = 0; i < 6u; i++)
-        vi_aa_fold(vi_fetch_texel(plan, memory, neighbours[i]),
+        vi_aa_fold(vi_fetch_texel(plan, memory,
+                                  raster_x + tap_x[i], raster_y + tap_y[i]),
                    lo, hi, second_lo, second_hi);
 
     /* Unsigned throughout: the offset may borrow, but the final truncation to
@@ -357,7 +375,6 @@ static inline void decode_row_16(const vi_scanout_plan *plan,
                                  bool apply_aa)
 {
     const uint32_t row_base = plan->origin + source_y * plan->source_stride * 2u;
-    const uint32_t row_first = source_y * plan->source_stride;
     const uint32_t width = plan->source_width;
     const sr_rgba8 *restrict table = vi_rgba5551_table;
     for (uint32_t x = 0; x < width; x++) {
@@ -371,7 +388,11 @@ static inline void decode_row_16(const vi_scanout_plan *plan,
                 const uint32_t coverage = (uint32_t)((raw & 1u) << 2) |
                     sr_memory_read_hidden_sample(memory, address, raw, sample);
                 if (coverage != 7u)
-                    vi_filter_pixel(plan, memory, row_first + x, coverage, &row[slot]);
+                    vi_filter_pixel(plan, memory,
+                                    (int32_t)(x * (uint32_t)SOFTRDP_SCALE + sx),
+                                    (int32_t)(source_y * (uint32_t)SOFTRDP_SCALE +
+                                              sub_row),
+                                    coverage, &row[slot]);
             }
         }
     }
@@ -383,7 +404,6 @@ static inline void decode_row_32(const vi_scanout_plan *plan,
                                  bool apply_aa)
 {
     const uint32_t row_base = plan->origin + source_y * plan->source_stride * 4u;
-    const uint32_t row_first = source_y * plan->source_stride;
     const uint32_t width = plan->source_width;
     for (uint32_t x = 0; x < width; x++) {
         const uint32_t address = mask_addr(memory, row_base + x * 4u);
@@ -396,7 +416,11 @@ static inline void decode_row_32(const vi_scanout_plan *plan,
             if (apply_aa) {
                 const uint32_t coverage = (raw >> 5) & 7u;
                 if (coverage != 7u)
-                    vi_filter_pixel(plan, memory, row_first + x, coverage, &row[slot]);
+                    vi_filter_pixel(plan, memory,
+                                    (int32_t)(x * (uint32_t)SOFTRDP_SCALE + sx),
+                                    (int32_t)(source_y * (uint32_t)SOFTRDP_SCALE +
+                                              sub_row),
+                                    coverage, &row[slot]);
             }
         }
     }
@@ -406,11 +430,13 @@ static void decode_row(const vi_scanout_plan *plan,
                        const sr_memory *memory, uint32_t source_y,
                        uint32_t sub_row, sr_rgba8 *restrict row)
 {
-    /* The VI's antialiasing filter reconstructs an edge from a coverage value
-     * because the hardware has one sample per pixel to work with. Supersampling
-     * has already resolved those edges with real samples, so filtering again
-     * only blurs them. */
-    const bool apply_aa = SOFTRDP_SCALE == 1 && plan->aa_mode < VI_AA_RESAMP_ONLY;
+    /*
+     * Runs at every scale. The RDP writes coverage PER SAMPLE, so a sample on a
+     * polygon edge still carries a partial value above scale 1 and the filter
+     * still has something real to act on; suppressing it would make a scaled
+     * frame look unlike both the hardware and the unscaled path.
+     */
+    const bool apply_aa = plan->aa_mode < VI_AA_RESAMP_ONLY;
     if (plan->bytes_per_pixel == 2u) {
         if (apply_aa) decode_row_16(plan, memory, source_y, sub_row, row, true);
         else          decode_row_16(plan, memory, source_y, sub_row, row, false);
