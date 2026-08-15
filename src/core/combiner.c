@@ -136,11 +136,13 @@ void rdp_combiner_make_passthrough(rdp_combiner_program *program,
 {
     if (!program) return;
     memset(program, 0, sizeof(*program));
+    /* Through the add input, not a multiply by ONE. The hardware C selector has
+     * no ONE encoding, and 0x100 in the multiplier is -256 to the sign rule the
+     * real combiner applies there; the add input reaches the same result with
+     * an operand the hardware could actually produce. */
     for (uint32_t i = 0; i < 2u; i++) {
-        program->cycle[i].rgb_a = (uint8_t)rgb;
-        program->cycle[i].rgb_c = RDP_COMBINER_ONE;
-        program->cycle[i].alpha_a = (uint8_t)alpha;
-        program->cycle[i].alpha_c = RDP_COMBINER_ONE;
+        program->cycle[i].rgb_d = (uint8_t)rgb;
+        program->cycle[i].alpha_d = (uint8_t)alpha;
     }
     finish_program(program);
 }
@@ -185,14 +187,33 @@ static int32_t extend_9(int32_t value)
     return (value & 0x180) == 0x180 ? value | ~0x1ff : value;
 }
 
+/*
+ * The multiplier is the one combiner input the hardware sign-extends as an
+ * ordinary nine-bit number, so bit 8 alone is its sign. The other three take
+ * the rule above, which only goes negative once the top two bits are both set.
+ *
+ * The difference decides whether a product overflows upwards or downwards. A
+ * combined value above 255 fed back as the multiplier is negative here and
+ * positive under the other rule, and the clamp turns the first into black and
+ * the second into white - so getting this wrong replaces a darkening pass with
+ * a saturating bright one.
+ */
+static int32_t extend_multiplier_9(int32_t value)
+{
+    value &= 0x1ff;
+    return (value ^ 0x100) - 0x100;
+}
+
 static int32_t rgb_equation(int32_t a, int32_t b, int32_t c, int32_t d)
 {
-    return ((extend_9(a) - extend_9(b)) * extend_9(c) + extend_9(d) * 256 + 0x80) & 0x1ffff;
+    return ((extend_9(a) - extend_9(b)) * extend_multiplier_9(c) +
+            extend_9(d) * 256 + 0x80) & 0x1ffff;
 }
 
 static int32_t alpha_equation(int32_t a, int32_t b, int32_t c, int32_t d)
 {
-    return (((extend_9(a) - extend_9(b)) * extend_9(c) + extend_9(d) * 256 + 0x80) >> 8) & 0x1ff;
+    return (((extend_9(a) - extend_9(b)) * extend_multiplier_9(c) +
+             extend_9(d) * 256 + 0x80) >> 8) & 0x1ff;
 }
 
 static uint8_t clamp_9(int32_t value)
@@ -250,6 +271,14 @@ static inline void store_pack_8(uint16_t *dst, __m256i val)
     __m128i hi = _mm256_extracti128_si256(packed, 1);
     __m128i final_val = _mm_unpacklo_epi64(lo, hi);
     _mm_storeu_si128((__m128i *)dst, final_val);
+}
+
+/* Scalar extend_multiplier_9, vectorised. */
+static inline __m256i simde_extend_multiplier_9(__m256i value)
+{
+    __m256i v = _mm256_and_si256(value, _mm256_set1_epi32(0x1ff));
+    return _mm256_sub_epi32(_mm256_xor_si256(v, _mm256_set1_epi32(0x100)),
+                            _mm256_set1_epi32(0x100));
 }
 
 static inline __m256i simde_extend_9(__m256i value)
@@ -362,7 +391,7 @@ static inline void simd_cycle(const rdp_combiner_cycle *cycle,
 
         a = simde_extend_9(a);
         b = simde_extend_9(b);
-        c = simde_extend_9(c);
+        c = simde_extend_multiplier_9(c);
         d = simde_extend_9(d);
 
         __m256i diff = _mm256_sub_epi32(a, b);
