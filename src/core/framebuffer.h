@@ -110,6 +110,12 @@ static inline sr_result framebuffer_write_color_address(sr_memory *memory,
                                       (uint8_t)((color.a >> 5) & 3u), sample);
         return SR_OK;
     case RDP_SIZE_32BPP:
+        /* 32bpp stores coverage in the top three alpha bits and leaves the rest
+         * zero. The caller's alpha is (coverage << 5) | 0x1f, where the low bits
+         * only exist to carry coverage bit 2 into the 5551 LSB; storing them
+         * here would put 0x1f in every written pixel's alpha byte. The read side
+         * masks with the same 0xe0. */
+        color.a &= 0xe0u;
         sr_memory_write_be32_sample(memory, slot,
                                     pipeline_color_to_rgba8888(color), sample);
         return SR_OK;

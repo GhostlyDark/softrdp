@@ -218,6 +218,38 @@ static inline void raster_edge_cursor_advance(raster_edge_cursor *cursor,
     }
 }
 
+/*
+ * Two properties of the hardware edge walker that a wide accumulator with a
+ * numeric clamp does not have, and that only show up once a slope is steep
+ * enough to matter:
+ *
+ *  - the edge lives in a register of fixed width, so a runaway slope wraps
+ *    rather than growing without bound, and
+ *  - edges are snapped to eighths of a pixel, with a sticky bit standing in for
+ *    everything finer, BEFORE they are compared with each other or the scissor.
+ *
+ * Together they end a runaway edge (it reads as having crossed its partner) and
+ * then let it re-enter from the other side, instead of pinning it to the
+ * scissor and filling every remaining scanline.
+ *
+ */
+#define RASTER_EDGE_BITS (28u + SR_SCALE_LOG2)
+
+static inline int32_t raster_edge_truncate(int64_t x)
+{
+    const uint64_t mask = (1ull << RASTER_EDGE_BITS) - 1ull;
+    const uint64_t sign = 1ull << (RASTER_EDGE_BITS - 1u);
+    return (int32_t)(int64_t)(((((uint64_t)x) & mask) ^ sign) - sign);
+}
+
+/* 16.16 to eighths of a pixel; bit 0 means "and something below an eighth". */
+static inline int32_t raster_edge_snap(int32_t x)
+{
+    return (x >> 13) | ((x & 0x1fff) != 0 ? 1 : 0);
+}
+
+/* Rectangles carry their edges already clipped, so they only need the plain
+ * numeric clamp; the snapping above models the triangle edge walker. */
 static int32_t clamp_edge_x(int64_t x, int32_t minimum, int32_t maximum)
 {
     if (x < minimum) return minimum;
@@ -242,12 +274,18 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
     }
     const int scissor_y0 = (int)scale_scissor(state->scissor_y0);
     const int scissor_y1 = (int)scale_scissor(state->scissor_y1);
-    const int32_t scissor_x0 = (int32_t)scale_scissor(state->scissor_x0) << 14;
-    const int32_t scissor_x1 = (int32_t)scale_scissor(state->scissor_x1) << 14;
+    /* Eighths of a pixel on the RASTER grid: the scale rides on the scissor,
+     * so the edge itself stays the width of the register being modelled. */
+    const int32_t lo_scissor =
+        (int32_t)(state->scissor_x0 << 1) * (int32_t)SOFTRDP_SCALE;
+    const int32_t hi_scissor =
+        (int32_t)(state->scissor_x1 << 1) * (int32_t)SOFTRDP_SCALE;
     int min_edge = 0x3fffffff;
     int max_edge = -0x3fffffff;
     int full_x0 = -0x3fffffff;
     int full_x1 = 0x3fffffff;
+    bool all_over = true;
+    bool all_under = true;
 
     *span = (raster_span){ .y = y };
     for (int row = 0; row < 4; row++) {
@@ -255,20 +293,33 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
         int32_t left = RASTER_COVERAGE_NEVER_LEFT;
         int32_t right = RASTER_COVERAGE_NEVER_RIGHT;
 
-        if (y_sub >= setup->yh && y_sub < setup->yl &&
-            y_sub >= scissor_y0 && y_sub < scissor_y1) {
-            const int64_t xh = cursor->major[row];
-            const int64_t xl = y_sub < setup->ym
-                ? cursor->upper[row] : cursor->lower[row];
+        const int32_t major =
+            raster_edge_snap(raster_edge_truncate(cursor->major[row]));
+        const int32_t minor = raster_edge_snap(raster_edge_truncate(
+            y_sub < setup->ym ? cursor->upper[row] : cursor->lower[row]));
+        int32_t edge_l = setup->flip ? major : minor;
+        int32_t edge_r = setup->flip ? minor : major;
 
-            const int32_t edge_l = clamp_edge_x(setup->flip ? xh : xl, scissor_x0, scissor_x1);
-            const int32_t edge_r = clamp_edge_x(setup->flip ? xl : xh, scissor_x0, scissor_x1);
-            /* A degenerate row is left as the empty interval, exactly like a row
-             * outside the y range -- both mean "contributes no samples". */
-            if (edge_l < edge_r) {
-                left = edge_l;
-                right = edge_r;
-            }
+        /* Scanlines outside the y range still take part in these: leaving the
+         * scissor on one side drops the scanline rather than drawing it pinned
+         * to that edge, and that is what breaks a sweeping edge into bands. */
+        all_over = all_over && (edge_l < edge_r ? edge_l : edge_r) >= hi_scissor;
+        all_under = all_under && (edge_l > edge_r ? edge_l : edge_r) < lo_scissor;
+
+        if (edge_l < lo_scissor) edge_l = lo_scissor;
+        if (edge_l > hi_scissor) edge_l = hi_scissor;
+        if (edge_r < lo_scissor) edge_r = lo_scissor;
+        if (edge_r > hi_scissor) edge_r = hi_scissor;
+
+        /* Comparing with the sticky bit dropped puts this at quarter-pixel
+         * resolution, which is what lets a wrapped edge read as crossed. A row
+         * that fails it is left as the empty interval, exactly like a row
+         * outside the y range - both mean "contributes no samples". */
+        if (y_sub >= setup->yh && y_sub < setup->yl &&
+            y_sub >= scissor_y0 && y_sub < scissor_y1 &&
+            (edge_l >> 1) <= (edge_r >> 1)) {
+            left = (int32_t)((int64_t)edge_l << 13);
+            right = (int32_t)((int64_t)edge_r << 13);
         }
 
         span->coverage.left[row] = left;
@@ -289,6 +340,10 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
         if (row_full_x1 < full_x1) full_x1 = row_full_x1;
     }
 
+    /* Every sample clipped the same way means the scanline missed the scissor
+     * entirely on that side; the hardware drops it rather than drawing a span
+     * pinned to the edge. */
+    if (all_over || all_under) return false;
     if (min_edge > max_edge) return false;
     span->coverage.full_x0 = full_x0;
     span->coverage.full_x1 = full_x1;
@@ -299,41 +354,64 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
 
 static bool fill_triangle_span_for_y(const raster_triangle_setup *setup,
                                      const rdp_state *state,
+                                     const raster_edge_cursor *cursor,
                                      int y,
                                      raster_span *span)
 {
-    const int64_t y_center = (int64_t)y * 4 + 2;
-    /* Snapped at hardware precision: `& ~3` means "a whole hardware
-     * scanline", and applying it after scaling would snap to half of one,
-     * displacing the whole edge walk for every triangle whose yh happens to
-     * carry the bits the mask discards. */
-    const int64_t yh_base = sr_snap_scaled(setup->yh, 2u);
-    const int64_t dy_h = y_center - yh_base;
-    const int64_t xh = (int64_t)edge_origin(setup->xh) +
-        dy_h * edge_step(setup->dxhdy);
-    const int64_t xl = y_center < setup->ym
-        ? (int64_t)edge_origin(setup->xm) + dy_h * edge_step(setup->dxmdy)
-        : (int64_t)edge_origin(setup->xl) +
-          (y_center - setup->ym) * edge_step(setup->dxldy);
     *span = (raster_span){ .y = y };
-    if (setup->flip) {
-        span->x0 = fixed_ceil_div(xh, 0x10000);
-        span->x1 = fixed_ceil_div(xl, 0x10000) - 1;
-    } else {
-        span->x0 = fixed_ceil_div(xl, 0x10000);
-        span->x1 = fixed_ceil_div(xh, 0x10000) - 1;
-    }
     /* Empty scissor clips the fill triangle away; see triangle_span_for_y. Do
      * not expand a zero high edge into a full-screen default. */
     if (state->scissor_x1 <= state->scissor_x0 ||
         state->scissor_y1 <= state->scissor_y0) {
         return false;
     }
-    const int min_x = (int)((scale_scissor(state->scissor_x0) + 3u) >> 2);
-    const int max_x = (int)((scale_scissor(state->scissor_x1) - 1u) >> 2);
-    const int min_y = (int)((scale_scissor(state->scissor_y0) + 3u) >> 2);
-    const int max_y = (int)((scale_scissor(state->scissor_y1) - 1u) >> 2);
-    if (y < min_y || y > max_y) return false;
+    /*
+     * Fill mode has no coverage, so the span is the UNION of what the four
+     * sub-scanlines touch, each truncated to a whole pixel - not the single
+     * edge pair at the scanline centre. Sampling the centre and rounding the
+     * leading edge up loses the one or two pixels the first and last
+     * sub-scanline reach past it, which shows as a ragged edge one to three
+     * pixels inside the hardware's on every sloped fill triangle.
+     */
+    const int sub_y0 = (int)scale_scissor(state->scissor_y0);
+    const int sub_y1 = (int)scale_scissor(state->scissor_y1);
+    int major_lo = 0x3fffffff, major_hi = -0x3fffffff;
+    int minor_lo = 0x3fffffff, minor_hi = -0x3fffffff;
+    for (int row = 0; row < 4; row++) {
+        const int64_t y_sub = (int64_t)y * 4 + row;
+        if (y_sub < setup->yh || y_sub >= setup->yl) continue;
+        if (y_sub < sub_y0 || y_sub >= sub_y1) continue;
+        const int major = fixed_floor_div(cursor->major[row], 0x10000);
+        const int minor = fixed_floor_div(
+            y_sub < setup->ym ? cursor->upper[row] : cursor->lower[row], 0x10000);
+        if (major < major_lo) major_lo = major;
+        if (major > major_hi) major_hi = major;
+        if (minor < minor_lo) minor_lo = minor;
+        if (minor > minor_hi) minor_hi = minor;
+    }
+    if (major_lo > major_hi) return false;  /* no sub-scanline contributes */
+    if (setup->flip) {
+        span->x0 = major_lo;
+        span->x1 = minor_hi;
+    } else {
+        span->x0 = minor_lo;
+        span->x1 = major_hi;
+    }
+    /* Fill mode writes whole hardware pixels - there is no coverage to carry a
+     * partly covered one. Widening the span to hardware-pixel boundaries is
+     * what keeps a scaled render agreeing with the scale-1 image, which is the
+     * hardware result; without it a span that starts on an odd raster column
+     * leaves the pixel's leading sample clear and the resolve drops it. */
+    span->x0 = sr_pixel_to_raster((int32_t)sr_raster_to_pixel((uint32_t)span->x0));
+    span->x1 = sr_pixel_to_raster((int32_t)sr_raster_to_pixel((uint32_t)span->x1)) +
+               (int)SOFTRDP_SCALE - 1;
+    /* The hardware clamps an out-of-range edge TO the scissor boundary and then
+     * truncates, so the pixel the boundary falls in is drawn at both ends -
+     * the same rule the sampled path gets from clamping in fixed point. The
+     * y range needs no separate test: the sub-scanline loop above already
+     * dropped every sub-scanline outside the scissor. */
+    const int min_x = (int)(scale_scissor(state->scissor_x0) >> 2);
+    const int max_x = (int)(scale_scissor(state->scissor_x1) >> 2);
     if (span->x0 < min_x) span->x0 = min_x;
     if (span->x1 > max_x) span->x1 = max_x;
     /* Fill mode covers every pixel of the span, so the fully covered range spans
@@ -450,12 +528,24 @@ sr_result raster_submit_triangle(sr_memory *memory,
     scale_triangle_setup(&decoded.position);
 
     const bool fill_triangle = cmd->id == RDP_CMD_FILL_TRIANGLE;
-    const int yh = fill_triangle
-        ? fixed_ceil_div(decoded.position.yh - 2, 4)
-        : fixed_floor_div(decoded.position.yh, 4);
-    const int yl = fill_triangle
-        ? fixed_ceil_div(decoded.position.yl - 2, 4)
-        : fixed_ceil_div(decoded.position.yl, 4);
+    /*
+     * FILL_TRIANGLE names the command payload - no shade, texture or depth
+     * coefficients - not the rasterization rule. Only FILL cycle mode uses the
+     * coverage-free fill span; in one- or two-cycle mode a 0x08 triangle runs
+     * the ordinary combiner and blender and therefore needs real per-sample
+     * coverage. Selecting the span by opcode instead handed those primitives
+     * full coverage on every pixel, which CVG_CLAMP hides by saturating and
+     * CVG_WRAP exposes on every edge pixel. Same condition as
+     * pipeline_compile_triangle's fill_mode, so the two cannot disagree.
+     */
+    const bool fill_span = fill_triangle &&
+                           state->other_modes.cycle_type == RDP_CYCLE_FILL;
+    /* A scanline participates if ANY of its four sub-scanlines falls inside
+     * [yh, yl) - the same rule in fill mode as everywhere else, since the fill
+     * span is the union of the sub-scanlines rather than the centre sample.
+     * Rows that turn out to contribute nothing are dropped by the span itself. */
+    const int yh = fixed_floor_div(decoded.position.yh, 4);
+    const int yl = fixed_ceil_div(decoded.position.yl, 4);
 
     if (yl <= yh) {
         return SR_OK;
@@ -472,16 +562,14 @@ sr_result raster_submit_triangle(sr_memory *memory,
     const uint32_t offset = state->worker_offset;
 
     raster_edge_cursor edge_cursor;
-    if (!fill_triangle)
-        raster_edge_cursor_init(&edge_cursor, &decoded.position, yh);
+    raster_edge_cursor_init(&edge_cursor, &decoded.position, yh);
 
     for (int y = yh; y < yl; y++) {
         raster_span span;
-        const bool has_span = fill_triangle
-            ? fill_triangle_span_for_y(&decoded.position, state, y, &span)
+        const bool has_span = fill_span
+            ? fill_triangle_span_for_y(&decoded.position, state, &edge_cursor, y, &span)
             : triangle_span_for_y(&decoded.position, state, &edge_cursor, y, &span);
-        if (!fill_triangle)
-            raster_edge_cursor_advance(&edge_cursor, &decoded.position);
+        raster_edge_cursor_advance(&edge_cursor, &decoded.position);
         if (!has_span) {
             continue;
         }
