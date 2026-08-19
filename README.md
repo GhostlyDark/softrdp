@@ -26,9 +26,9 @@ threading matter more.
 
 ## Requirements
 
-- Windows or Linux
-- OpenGL 3.3
-- CPU with AVX2 support
+* Windows or Linux
+* OpenGL 3.3
+* CPU with AVX2 support
 
 ## Building
 
@@ -36,7 +36,7 @@ threading matter more.
 builds the Project64 plugin, which is a 32-bit DLL by definition and needs a
 32-bit MinGW toolchain (`i686-w64-mingw32-gcc`).
 
-```
+```text
 make mupen64plus   # build/mupen64plus-video-softrdp.dll, build/linux/...so
 make pj64          # build32/softrdp-pj64.dll (Windows only)
 make               # everything available on this host
@@ -77,11 +77,82 @@ Scale=1
 size and fullscreen come from the emulator's own `Video-General` section, as
 with any Mupen64Plus video plugin.
 
+## Technical findings
+
+### Threading
+
+SoftRDP implements scanline-parallel rendering with automatic hazard tracking,
+allowing multithreading to preserve accuracy without selectable compatibility
+profiles.
+
+Every worker replays the same ordered command batch with private RDP and TMEM
+state while rendering separate scanlines. As commands are collected, SoftRDP
+tracks pending framebuffer and depth buffer writes and flushes the batch when a
+render target changes or a texture load overlaps data that is still being
+produced.
+
+This applies read-after-write dependency handling directly to the memory
+behavior of the N64 RDP, deriving synchronization points from the command stream
+and its memory dependencies.
+
+The scanline interleaving architecture was previously demonstrated successfully
+by ata4 in Angrylion RDP Plus and provided an important reference for
+SoftRDP. Angrylion RDP Plus handles synchronization through compatibility
+profiles, while SoftRDP develops the approach further by deriving synchronization
+points automatically from the command stream.
+
+### 2x rendering
+
+SoftRDP implements 2x internal rendering on the CPU by representing each RDRAM
+pixel as a 2 by 2 sample grid, with corresponding color, depth, and hidden
+coverage data.
+
+This follows the multisampled RDRAM model demonstrated on the GPU by
+Themaister's paraLLEl-RDP, including the use of a reference copy to maintain
+coherence with normal emulated memory.
+
+SoftRDP keeps the first sample in ordinary RDRAM while storing the remaining
+samples in address-indexed side planes. Other emulator components and RDP
+texture loads therefore retain the normal RDRAM view, while the renderer and VI
+can access the complete high-resolution sample grid.
+
+Changes made to RDRAM outside the renderer are detected and propagated to the
+additional samples, and address-based storage preserves overlapping framebuffer
+layouts.
+
+To make this practical on the CPU, SoftRDP compiles the scale-dependent core
+into separate 1x and 2x variants. Selection occurs when the rendering context is
+created, allowing scale calculations and conditional paths to be removed from
+the performance-critical pixel loops.
+
+### Vectorization
+
+SoftRDP organizes rendering into 16-pixel packets, exposing independent pixel
+operations to SIMD while preserving the exact fixed-point behavior of the RDP.
+
+Its most successful application is the color combiner, where the uniform
+combiner configuration allows programmable inputs to be selected for an entire
+vector. AVX2 evaluates the complete 9-bit equation for eight pixels at once,
+including both cycles, sign extension, rounding, and clamping.
+
+The compiler also vectorizes several branch-free interpolation, perspective
+division, coordinate generation, and texture arithmetic loops.
+
+Vectorization cannot be applied uniformly because coverage, texture addressing,
+depth testing, alpha rejection, blending, and framebuffer access often diverge
+between pixels or require irregular memory operations. SoftRDP therefore uses a
+hybrid pipeline combining explicit SIMD, compiler vectorization, packet
+processing, and scalar handling where necessary.
+
+Among the CPU RDP implementations examined during development, none applied
+vectorization across the rendering pipeline to this extent.
+
 ## Acknowledgements
 
-Built on the understanding of the RDP established by paraLLEl-RDP and by the
-angrylion RDP reference plugin: Angrylion, Ville Linde, MooglyGuy and others,
-and ata4 for angrylion-rdp-plus.
+SoftRDP is a distinct RDP implementation, informed by the RDP research and
+reference work of Angrylion, Ville Linde, MooglyGuy and others; by Themaister's
+paraLLEl-RDP, including implementation ideas and licensed material derived from
+it; and by ideas and techniques demonstrated in ata4's angrylion-rdp-plus.
 
 ## License
 
