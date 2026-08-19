@@ -673,6 +673,25 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
     }
 }
 
+/* Apply the fixed conversion path to a decoded non-YUV texel. */
+static inline void tmem_apply_color_convert(const rdp_texture_sample_state *sample,
+                                            rdp_color *color)
+{
+    const int32_t u = color->r;
+    const int32_t v = color->g;
+    const int32_t y = (int32_t)color->b;
+
+    const int32_t r_val = y + ((sample->convert_k0_tf * v + 0x80) >> 8);
+    const int32_t g_val = y + ((sample->convert_k1_tf * u +
+                                sample->convert_k2_tf * v + 0x80) >> 8);
+    const int32_t b_val = y + ((sample->convert_k3_tf * u + 0x80) >> 8);
+
+    color->r = r_val < 0 ? 0 : (r_val > 255 ? 255 : (uint8_t)r_val);
+    color->g = g_val < 0 ? 0 : (g_val > 255 ? 255 : (uint8_t)g_val);
+    color->b = b_val < 0 ? 0 : (b_val > 255 ? 255 : (uint8_t)b_val);
+    color->a = (uint8_t)y;
+}
+
 static inline bool tmem_sample_color(const tmem_state *tmem, const rdp_texture_sample_state *sample, int32_t s, int32_t t, rdp_color *color)
 {
     if (!color || !sample || sample->tile_index >= 8) {
@@ -1274,7 +1293,7 @@ static inline bool tmem_sample_bilerp_compiled_fixed5(const tmem_state *tmem,
     return tmem_fetch_color_local(tmem, sample, local_s, local_t, color);
 }
 
-static inline bool tmem_sample_color_fixed5(const tmem_state *tmem, const rdp_texture_sample_state *sample, int32_t s_fixed, int32_t t_fixed, rdp_color *color)
+static inline bool tmem_sample_color_fixed5_raw(const tmem_state *tmem, const rdp_texture_sample_state *sample, int32_t s_fixed, int32_t t_fixed, rdp_color *color)
 {
     if (!color || !sample || sample->tile_index >= 8) return false;
     if (sample->width && sample->height && sample->stride) {
@@ -1294,6 +1313,13 @@ static inline bool tmem_sample_color_fixed5(const tmem_state *tmem, const rdp_te
     uint32_t local_s, local_t;
     if (!tmem_resolve_texel_coord_fixed5(tmem, sample, s_fixed, t_fixed, &local_s, &local_t)) return false;
     return tmem_fetch_color_local(tmem, sample, local_s, local_t, color);
+}
+
+static inline bool tmem_sample_color_fixed5(const tmem_state *tmem, const rdp_texture_sample_state *sample, int32_t s_fixed, int32_t t_fixed, rdp_color *color)
+{
+    if (!tmem_sample_color_fixed5_raw(tmem, sample, s_fixed, t_fixed, color)) return false;
+    if (sample->convert_enable) tmem_apply_color_convert(sample, color);
+    return true;
 }
 
 #endif

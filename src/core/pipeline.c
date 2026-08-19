@@ -264,13 +264,17 @@ static SR_ALWAYS_INLINE bool sample_compiled_texture(const tmem_state *tmem,
                                            int32_t s, int32_t t,
                                            rdp_color *color, rdp_block_sampler_kind sampler)
 {
+    /* Specialised samplers bypass the conversion wrapper. */
+    bool ok;
     if (sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
-        return tmem_sample_rgba16_bilerp_fixed5(tmem, sample, s, t, color);
+        ok = tmem_sample_rgba16_bilerp_fixed5(tmem, sample, s, t, color);
     } else if (sampler == RDP_BLOCK_SAMPLER_RGBA16_POINT) {
-        return tmem_sample_rgba16_point_fixed5(tmem, sample, s, t, color);
+        ok = tmem_sample_rgba16_point_fixed5(tmem, sample, s, t, color);
     } else {
-        return tmem_sample_color_fixed5(tmem, sample, s, t, color);
+        ok = tmem_sample_color_fixed5_raw(tmem, sample, s, t, color);
     }
+    if (ok && sample->convert_enable) tmem_apply_color_convert(sample, color);
+    return ok;
 }
 
 static SR_ALWAYS_INLINE void sample_triangle_texture_block(

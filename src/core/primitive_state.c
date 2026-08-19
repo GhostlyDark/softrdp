@@ -127,7 +127,10 @@ static void pipeline_compile_texture(rdp_texture_sample_state *texture,
                                    : registers->other_modes.bilerp0;
     texture->sample_quad = registers->other_modes.sample_quad;
     texture->mid_texel = registers->other_modes.mid_texel;
-    texture->convert_one = registers->other_modes.convert_one;
+    texture->convert_one = second_cycle && registers->other_modes.convert_one;
+    texture->convert_enable = texture->tile.format != RDP_FORMAT_YUV &&
+        !texture->bilerp && !texture->convert_one &&
+        registers->other_modes.cycle_type != RDP_CYCLE_COPY;
     texture->convert_k0_tf = registers->convert_k0_tf;
     texture->convert_k1_tf = registers->convert_k1_tf;
     texture->convert_k2_tf = registers->convert_k2_tf;

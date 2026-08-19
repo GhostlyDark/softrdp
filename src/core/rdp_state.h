@@ -258,6 +258,8 @@ typedef struct rdp_texture_sample_state {
     bool sample_quad;
     bool mid_texel;
     bool convert_one;
+    /* Fixed conversion for non-YUV samples with bi_lerp clear. */
+    bool convert_enable;
     int32_t convert_k0_tf;
     int32_t convert_k1_tf;
     int32_t convert_k2_tf;
