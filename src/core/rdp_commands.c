@@ -360,7 +360,14 @@ sr_result rdp_execute_command(sr_memory *memory,
     }
 
     case RDP_CMD_LOAD_TLUT:
-    case RDP_CMD_LOAD_TILE:                       return tmem_load_tile(tmem, memory, state, cmd);
+    case RDP_CMD_LOAD_TILE: {
+        rdp_tile *tile = &state->tiles[cmd->decoded.load.tile_index];
+        tile->sl = cmd->decoded.load.sl;
+        tile->tl = cmd->decoded.load.tl;
+        tile->sh = cmd->decoded.load.sh;
+        tile->th = cmd->decoded.load.th;
+        return tmem_load_tile(tmem, memory, state, cmd);
+    }
 
     case RDP_CMD_SET_COMBINE:                    state->combiner = cmd->decoded.set_combine; return SR_OK;
 

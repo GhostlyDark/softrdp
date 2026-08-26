@@ -1,3 +1,11 @@
+/*
+ * Portions of the internal-resolution scaling implementation are adapted
+ * from Parallel-RDP.
+ *
+ * Copyright (c) 2020 Themaister
+ * Used under the MIT License
+ */
+
 #include "pipeline.h"
 
 #include <limits.h>

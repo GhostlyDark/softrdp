@@ -275,7 +275,7 @@ static inline void store_unsampled_texels(rdp_fragment_block *block,
 static inline bool sampler_batchable_compact(const rdp_texture_sample_state *s)
 {
     const rdp_sampler_class sc = s->sampler_class;
-    return s->tile_index < 8u && s->width && s->height && s->stride &&
+    return s->tile_index < 8u && s->width && s->height &&
            (sc == RDP_SAMPLER_I4_BILERP || sc == RDP_SAMPLER_CI8_TLUT_BILERP ||
             sc == RDP_SAMPLER_I8_BILERP || sc == RDP_SAMPLER_IA8_BILERP);
 }
@@ -1229,8 +1229,9 @@ sr_result pipeline_render_copy_rectangle_span(sr_memory *memory,
             work->dtdx_fixed, index, work->texture_coord_shift,
             work->texture_step_shift);
         rdp_color texel;
-        if (!tmem_sample_color_fixed5(primitive->tmem, &primitive->texture,
-                                      s_fixed, t_fixed, &texel)) {
+        const bool sampled = tmem_sample_color_fixed5(
+            primitive->tmem, &primitive->texture, s_fixed, t_fixed, &texel);
+        if (!sampled) {
             continue;
         }
 

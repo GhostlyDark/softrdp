@@ -75,22 +75,17 @@ void pipeline_resolve_tile_bounds(const rdp_state *state,
     if (!bounds) {
         return;
     }
-    if (!state || !tmem || tile_index >= 8) {
+    if (!state || tile_index >= 8) {
         memset(bounds, 0, sizeof(*bounds));
         return;
     }
 
     const rdp_tile *tile = &state->tiles[tile_index];
-    bounds->sl = tmem->tile_sl[tile_index];
-    bounds->tl = tmem->tile_tl[tile_index];
-    bounds->sh = tmem->tile_sh[tile_index];
-    bounds->th = tmem->tile_th[tile_index];
-    if (tile->sh != tile->sl || tile->th != tile->tl) {
-        bounds->sl = 0u;
-        bounds->tl = 0u;
-        bounds->sh = ((tile->sh >> 2) - (tile->sl >> 2)) & 0x3ffu;
-        bounds->th = ((tile->th >> 2) - (tile->tl >> 2)) & 0x3ffu;
-    }
+    (void)tmem;
+    bounds->sl = 0u;
+    bounds->tl = 0u;
+    bounds->sh = ((tile->sh >> 2) - (tile->sl >> 2)) & 0x3ffu;
+    bounds->th = ((tile->th >> 2) - (tile->tl >> 2)) & 0x3ffu;
 }
 
 void pipeline_compile_framebuffer(rdp_framebuffer_state *framebuffer,
@@ -141,9 +136,8 @@ static void pipeline_compile_texture(rdp_texture_sample_state *texture,
     uint32_t texture_stride;
     if (tmem_tile_sample_layout(tmem, texture, &texture_width,
                                 &texture_height, &texture_stride)) {
-        /* A masked axis addresses the mask period directly in TMEM. Tile
-         * bounds and recorded load footprints are clamp metadata, not a hard
-         * limit for wrapped/reinterpreted render tiles. */
+        /* Masking addresses its period directly. Width and height are derived
+         * only from the current render tile; loads do not create textures. */
         if (!texture->tile.clamp_s && texture->tile.mask_s) {
             const uint32_t period = 1u << texture->tile.mask_s;
             if (texture_width < period) texture_width = period;

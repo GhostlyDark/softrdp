@@ -149,12 +149,19 @@ vectorization across the rendering pipeline to this extent.
 
 ## Acknowledgements
 
-SoftRDP is a distinct RDP implementation, informed by the RDP research and
-reference work of Angrylion, Ville Linde, MooglyGuy and others; by Themaister's
-paraLLEl-RDP, including implementation ideas and licensed material derived from
-it; and by ideas and techniques demonstrated in ata4's angrylion-rdp-plus.
+SoftRDP is a distinct RDP implementation informed by the research and reference work of Angrylion, Ville Linde, MooglyGuy, and others.
+
+SoftRDP incorporates and adapts code and implementation techniques from Rupert Carmichael's CEN64 RDP, based on work by Ville Linde, Ryan Holtz, Vas Crabb, Aaron Giles, and other contributors. It also includes MIT-licensed material derived from Themaister's paraLLEl-RDP and draws on ideas and techniques demonstrated in ata4's angrylion-rdp-plus.
+
+See THIRD_PARTY_NOTICES.md for attribution, copyright notices, and license terms applicable to third-party material.
 
 ## License
 
-MIT. Contains material derived from paraLLEl-RDP by Themaister; see
-`THIRD_PARTY_NOTICES.md`.
+SoftRDP is licensed under the MIT License, except for third-party material that remains subject to its respective license terms.
+
+This project contains or derives material from:
+
+* **CEN64 RDP**, licensed under the BSD 3-Clause License.
+* **paraLLEl-RDP** by Themaister, licensed under the MIT License.
+
+See `THIRD_PARTY_NOTICES.md` and the `LICENSES/` directory for the applicable third-party copyright notices and license texts.

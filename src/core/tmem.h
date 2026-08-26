@@ -8,16 +8,18 @@
 typedef struct rdp_command rdp_command;
 typedef struct sr_memory sr_memory;
 
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "SoftRDP TMEM requires a little-endian host"
+#endif
+
+/* Physical 4 KiB SRAM with native views for the texture hot paths. */
 typedef struct tmem_state {
-    uint8_t bytes[SR_TMEM_SIZE];
-    uint16_t tile_width[8];
-    uint16_t tile_height[8];
-    uint16_t tile_stride[8];
-    uint16_t tile_sl[8];
-    uint16_t tile_tl[8];
-    uint16_t tile_sh[8];
-    uint16_t tile_th[8];
-    uint64_t loads_seen;
+    union {
+        _Alignas(64) uint8_t bytes[SR_TMEM_SIZE];
+        uint16_t words[SR_TMEM_SIZE / 2u];
+        uint32_t dwords[SR_TMEM_SIZE / 4u];
+        uint64_t qwords[SR_TMEM_SIZE / 8u];
+    };
 } tmem_state;
 
 typedef struct tmem_texel_address {
@@ -30,7 +32,7 @@ typedef struct tmem_texel_address {
 extern rdp_color tmem_rgba16_decode_table[UINT16_MAX + 1u];
 
 void tmem_init(tmem_state *tmem);
-sr_result tmem_load_tile(tmem_state *tmem, sr_memory *memory, const rdp_state *state, const rdp_command *cmd);
+sr_result tmem_load_tile(tmem_state *tmem, sr_memory *memory, rdp_state *state, const rdp_command *cmd);
 
 static inline int32_t sign16_coord(int32_t value)
 {
@@ -66,15 +68,22 @@ static inline uint32_t tmem_align_row_stride(uint32_t bytes)
 
 static inline uint32_t tmem_physical_byte(uint32_t byte)
 {
-    /* TMEM words are stored in big-endian byte order in this representation.
-     * Word addressing already swaps adjacent 16-bit lanes, so byte textures
-     * select within the resulting word with XOR 2. */
-    return byte ^ 2u;
+    return byte ^ 3u;
 }
 
 static inline uint32_t tmem_physical_word_byte(uint32_t byte)
 {
     return ((byte >> 1) ^ 1u) << 1;
+}
+
+static inline uint16_t tmem_read_native16(const tmem_state *tmem, uint32_t byte)
+{
+    return tmem->words[(byte & 0xfffu) >> 1];
+}
+
+static inline void tmem_write_native16(tmem_state *tmem, uint32_t byte, uint16_t value)
+{
+    tmem->words[(byte & 0xfffu) >> 1] = value;
 }
 
 static inline int32_t fixed5_floor_to_texel(int32_t coord)
@@ -132,7 +141,7 @@ static inline bool tmem_resolve_rgba16_address_raw(const rdp_tile *tile,
                                                    uint32_t local_t,
                                                    tmem_texel_address *address)
 {
-    if (!tile || !address || stride == 0) {
+    if (!tile || !address) {
         return false;
     }
 
@@ -156,7 +165,7 @@ static inline bool tmem_resolve_rgba32_address_raw(const rdp_tile *tile,
                                                    uint32_t local_t,
                                                    tmem_texel_address *address)
 {
-    if (!tile || !address || stride == 0) {
+    if (!tile || !address) {
         return false;
     }
 
@@ -202,35 +211,18 @@ static inline bool tmem_tile_sample_layout(const tmem_state *tmem,
         return false;
     }
 
-    const uint32_t tile_index = sample->tile_index;
     const rdp_tile *tile = &sample->tile;
-    if (sample->width != 0 && sample->height != 0 && sample->stride != 0) {
+    if (sample->width != 0 && sample->height != 0) {
         *width = sample->width;
         *height = sample->height;
         *stride = sample->stride;
         return true;
     }
-    const bool single_descriptor_texel = tile->sh == tile->sl && tile->th == tile->tl;
-    if (!single_descriptor_texel && tmem_tile_extent_from_descriptor(tile, width, height)) {
-        *stride = tile->line;
-        if (*stride == 0) *stride = tmem_derived_row_stride(tile, *width);
-    } else if (tmem->tile_width[tile_index] != 0 && tmem->tile_height[tile_index] != 0) {
-        *width = tmem->tile_width[tile_index];
-        *height = tmem->tile_height[tile_index];
-        *stride = tmem->tile_stride[tile_index];
-    } else if (tmem_tile_extent_from_descriptor(tile, width, height)) {
-        *stride = tile->line ? tile->line : tmem_derived_row_stride(tile, *width);
-    } else {
+    if (!tmem_tile_extent_from_descriptor(tile, width, height)) {
         return false;
     }
-
-    /* SetTile.line belongs to the render tile and is authoritative for
-     * sampling. A load may have used another tile index, so per-load layout
-     * metadata for this index can be stale even though TMEM itself is valid. */
-    if (tile->line != 0)
-        *stride = tile->line;
-
-    return *stride != 0;
+    *stride = tile->line;
+    return true;
 }
 
 static inline bool tmem_resolve_texel_address_raw(const rdp_tile *tile,
@@ -239,7 +231,7 @@ static inline bool tmem_resolve_texel_address_raw(const rdp_tile *tile,
                                                   uint32_t local_t,
                                                   tmem_texel_address *address)
 {
-    if (!tile || !address || stride == 0) {
+    if (!tile || !address) {
         return false;
     }
 
@@ -411,7 +403,7 @@ static inline bool tmem_sample_rgba5551(const tmem_state *tmem, const rdp_textur
         return false;
     }
 
-    *texel = ((uint16_t)tmem->bytes[address.byte] << 8) | (uint16_t)tmem->bytes[address.byte + 1u];
+    *texel = tmem_read_native16(tmem, address.byte);
     return true;
 }
 
@@ -472,7 +464,7 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
 
     const rdp_tile *tile = &sample->tile;
     tmem_texel_address address;
-    const bool resolved = sample->width && sample->height && sample->stride
+    const bool resolved = sample->width && sample->height
         ? (local_s < sample->width && local_t < sample->height &&
            tmem_resolve_texel_address_raw(&sample->tile, sample->stride,
                                           local_s, local_t, &address))
@@ -502,11 +494,9 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
         }
 
         const uint32_t palette_logical = 0x800u + index * 8u;
-        const uint32_t palette_addr = tile->size == RDP_SIZE_16BPP
-            ? tmem_physical_word_byte(palette_logical) : palette_logical;
+        const uint32_t palette_addr = palette_logical;
         if (palette_addr + 1u >= SR_TMEM_SIZE) return false;
-        const uint16_t entry = ((uint16_t)tmem->bytes[palette_addr] << 8) |
-                               (uint16_t)tmem->bytes[palette_addr + 1u];
+        const uint16_t entry = tmem_read_native16(tmem, palette_addr);
         if (sample->tlut_ia) {
             const uint8_t intensity = (uint8_t)(entry >> 8);
             *color = (rdp_color){ intensity, intensity, intensity, (uint8_t)entry };
@@ -546,12 +536,9 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
             if (address.bytes != 2) {
                 return false;
             }
-            *color = (rdp_color){
-                tmem->bytes[address.byte],
-                tmem->bytes[address.byte],
-                tmem->bytes[address.byte],
-                tmem->bytes[address.byte + 1u]
-            };
+            const uint16_t texel = tmem_read_native16(tmem, address.byte);
+            const uint8_t intensity = (uint8_t)(texel >> 8);
+            *color = (rdp_color){ intensity, intensity, intensity, (uint8_t)texel };
             return true;
         default:
             return false;
@@ -574,8 +561,9 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
         /* The RDP does not reject the nominally invalid I16 encoding. Its
          * texture fetch unit exposes the two bytes as R,G,B,A = hi,lo,hi,lo. */
         if (tile->size == RDP_SIZE_16BPP && address.bytes == 2) {
-            const uint8_t high = tmem->bytes[address.byte];
-            const uint8_t low = tmem->bytes[address.byte + 1u];
+            const uint16_t texel = tmem_read_native16(tmem, address.byte);
+            const uint8_t high = (uint8_t)(texel >> 8);
+            const uint8_t low = (uint8_t)texel;
             *color = (rdp_color){ high, low, high, low };
             return true;
         }
@@ -600,8 +588,9 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
         }
         if ((tile->size == RDP_SIZE_16BPP || tile->size == RDP_SIZE_32BPP) &&
             address.bytes >= 2u) {
-            const uint8_t high = tmem->bytes[address.byte];
-            const uint8_t low = tmem->bytes[address.byte + 1u];
+            const uint16_t texel = tmem_read_native16(tmem, address.byte);
+            const uint8_t high = (uint8_t)(texel >> 8);
+            const uint8_t low = (uint8_t)texel;
             *color = (rdp_color){high, low, high, low};
             return true;
         }
@@ -621,8 +610,9 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
             (row_base + local_s) ^ row_xor) & 0x7ffu) | 0x800u;
         if (uv_addr + 1u >= 0x800u || y_addr >= SR_TMEM_SIZE) return false;
 
-        const int32_t u = (int32_t)tmem->bytes[uv_addr] - 128;
-        const int32_t v = (int32_t)tmem->bytes[uv_addr + 1u] - 128;
+        const uint16_t uv = tmem_read_native16(tmem, uv_addr);
+        const int32_t u = (int32_t)(uint8_t)(uv >> 8) - 128;
+        const int32_t v = (int32_t)(uint8_t)uv - 128;
         const uint8_t y = tmem->bytes[y_addr];
 
         if (sample->bilerp && !sample->convert_one) {
@@ -653,7 +643,7 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
         if (address.bytes != 2) {
             return false;
         }
-        const uint16_t texel = ((uint16_t)tmem->bytes[address.byte] << 8) | (uint16_t)tmem->bytes[address.byte + 1u];
+        const uint16_t texel = tmem_read_native16(tmem, address.byte);
         *color = pipeline_rgba5551_to_color(texel);
         return true;
     }
@@ -661,12 +651,12 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
         if (address.bytes != 4 || address.byte + 1u >= SR_TMEM_SIZE || address.byte2 + 1u >= SR_TMEM_SIZE) {
             return false;
         }
-        *color = (rdp_color){
-            tmem->bytes[address.byte],
-            tmem->bytes[address.byte + 1u],
-            tmem->bytes[address.byte2],
-            tmem->bytes[address.byte2 + 1u]
-        };
+        {
+            const uint16_t rg = tmem_read_native16(tmem, address.byte);
+            const uint16_t ba = tmem_read_native16(tmem, address.byte2);
+            *color = (rdp_color){(uint8_t)(rg >> 8), (uint8_t)rg,
+                                 (uint8_t)(ba >> 8), (uint8_t)ba};
+        }
         return true;
     default:
         return false;
@@ -711,7 +701,7 @@ static inline bool tmem_resolve_compiled_axis_shifted_fixed5(
     const rdp_texture_sample_state *sample, int32_t shifted, bool s_axis,
     uint32_t *local)
 {
-    if (!sample || !local || !sample->width || !sample->height || !sample->stride) return false;
+    if (!sample || !local || !sample->width || !sample->height) return false;
     const rdp_tile *tile = &sample->tile;
     const int32_t origin = (int32_t)(s_axis ? tile->sl : tile->tl) << 3;
     const uint32_t bound_lo = s_axis ? sample->bounds.sl : sample->bounds.tl;
@@ -761,8 +751,7 @@ static inline bool tmem_fetch_rgba16_local(const tmem_state *tmem,
     if (!tmem_resolve_rgba16_address_raw(&sample->tile, sample->stride,
                                          local_s, local_t, &address) ||
         address.byte + 1u >= SR_TMEM_SIZE) return false;
-    const uint16_t texel = ((uint16_t)tmem->bytes[address.byte] << 8) |
-                           (uint16_t)tmem->bytes[address.byte + 1u];
+    const uint16_t texel = tmem_read_native16(tmem, address.byte);
     *color = tmem_rgba16_decode_table[texel];
     return true;
 }
@@ -808,8 +797,7 @@ static inline bool tmem_fetch_compact_local(const tmem_state *tmem,
     }
     const uint32_t palette_addr = 0x800u + (uint32_t)tmem->bytes[address.byte] * 8u;
     if (palette_addr + 1u >= SR_TMEM_SIZE) return false;
-    const uint16_t entry = ((uint16_t)tmem->bytes[palette_addr] << 8) |
-                           (uint16_t)tmem->bytes[palette_addr + 1u];
+    const uint16_t entry = tmem_read_native16(tmem, palette_addr);
     if (sample->tlut_ia) {
         const uint8_t intensity = (uint8_t)(entry >> 8);
         *color = (rdp_color){ intensity, intensity, intensity, (uint8_t)entry };
@@ -947,7 +935,7 @@ static inline uint16_t tmem_sample_rgba16_bilerp_block(
     uint32_t count,
     rdp_color *out)
 {
-    if (!sample->width || !sample->height || !sample->stride) {
+    if (!sample->width || !sample->height) {
         return 0;
     }
 
@@ -1004,8 +992,7 @@ static inline uint16_t tmem_sample_rgba16_bilerp_block(
                 const uint32_t byte = tmem_physical_word_byte(                     \
                     logical ^ (((lt) & 1u) ? 4u : 0u));                            \
                 if (byte + 1u >= SR_TMEM_SIZE) goto lane_fallback;                 \
-                const uint16_t texel = ((uint16_t)tmem->bytes[byte] << 8) |        \
-                                       (uint16_t)tmem->bytes[byte + 1u];           \
+                const uint16_t texel = tmem_read_native16(tmem, byte);             \
                 (dst) = tmem_rgba16_decode_table[texel];                          \
             } while (0)
 
@@ -1048,8 +1035,7 @@ static inline uint16_t tmem_sample_rgba16_bilerp_block(
             const uint32_t byte = tmem_physical_word_byte(
                 logical ^ ((t0 & 1u) ? 4u : 0u));
             if (byte + 1u >= SR_TMEM_SIZE) continue;
-            const uint16_t texel = ((uint16_t)tmem->bytes[byte] << 8) |
-                                   (uint16_t)tmem->bytes[byte + 1u];
+            const uint16_t texel = tmem_read_native16(tmem, byte);
             out[lane] = tmem_rgba16_decode_table[texel];
             ok_mask |= bit;
         }
@@ -1089,8 +1075,7 @@ static inline bool tmem_compact_decode_texel(const tmem_state *tmem,
     }
     const uint32_t palette_addr = 0x800u + (uint32_t)tmem->bytes[byte] * 8u;
     if (palette_addr + 1u >= SR_TMEM_SIZE) return false;
-    const uint16_t entry = ((uint16_t)tmem->bytes[palette_addr] << 8) |
-                           (uint16_t)tmem->bytes[palette_addr + 1u];
+    const uint16_t entry = tmem_read_native16(tmem, palette_addr);
     if (tlut_ia) {
         const uint8_t intensity = (uint8_t)(entry >> 8);
         *color = (rdp_color){ intensity, intensity, intensity, (uint8_t)entry };
@@ -1116,7 +1101,7 @@ static inline uint16_t tmem_sample_compact_bilerp_block(
     uint32_t count,
     rdp_color *out)
 {
-    if (!sample->width || !sample->height || !sample->stride) {
+    if (!sample->width || !sample->height) {
         return 0;
     }
 
@@ -1177,10 +1162,10 @@ static inline uint16_t tmem_sample_compact_bilerp_block(
                 uint32_t byte;                                                    \
                 uint8_t subtexel;                                                 \
                 if (is_4bpp) {                                                    \
-                    byte = (tmem_base + (lt) * stride + (((ls) >> 1) ^ rxor)) ^ 2u;\
+                    byte = (tmem_base + (lt) * stride + (((ls) >> 1) ^ rxor)) ^ 3u;\
                     subtexel = (uint8_t)((ls) & 1u);                              \
                 } else {                                                          \
-                    byte = (tmem_base + (lt) * stride + ((ls) ^ rxor)) ^ 2u;      \
+                    byte = (tmem_base + (lt) * stride + ((ls) ^ rxor)) ^ 3u;      \
                     subtexel = 0u;                                                \
                 }                                                                 \
                 if (byte >= SR_TMEM_SIZE) goto lane_fallback;                     \
@@ -1226,10 +1211,10 @@ static inline uint16_t tmem_sample_compact_bilerp_block(
             uint32_t byte;
             uint8_t subtexel;
             if (is_4bpp) {
-                byte = (tmem_base + t0 * stride + ((s0 >> 1) ^ rxor)) ^ 2u;
+                byte = (tmem_base + t0 * stride + ((s0 >> 1) ^ rxor)) ^ 3u;
                 subtexel = (uint8_t)(s0 & 1u);
             } else {
-                byte = (tmem_base + t0 * stride + (s0 ^ rxor)) ^ 2u;
+                byte = (tmem_base + t0 * stride + (s0 ^ rxor)) ^ 3u;
                 subtexel = 0u;
             }
             if (byte >= SR_TMEM_SIZE) continue;
@@ -1296,7 +1281,7 @@ static inline bool tmem_sample_bilerp_compiled_fixed5(const tmem_state *tmem,
 static inline bool tmem_sample_color_fixed5_raw(const tmem_state *tmem, const rdp_texture_sample_state *sample, int32_t s_fixed, int32_t t_fixed, rdp_color *color)
 {
     if (!color || !sample || sample->tile_index >= 8) return false;
-    if (sample->width && sample->height && sample->stride) {
+    if (sample->width && sample->height) {
         if (sample->sampler_class == RDP_SAMPLER_RGBA16_BILERP)
             return tmem_sample_rgba16_bilerp_fixed5(tmem, sample, s_fixed, t_fixed, color);
         if (sample->sampler_class == RDP_SAMPLER_RGBA16_POINT)
