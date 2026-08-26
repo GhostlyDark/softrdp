@@ -31,7 +31,14 @@ typedef struct rdp_combiner_inputs {
 typedef struct rdp_fragment_block {
     uint32_t count;
     uint16_t active_mask;
-    uint16_t accepted_mask;
+    union {
+        /* After the alpha stage: lanes accepted for colour/depth writes. */
+        uint16_t accepted_mask;
+        /* Before the alpha stage this storage is free. Span setup records all
+         * lanes with geometric coverage 8 here so the execution hint changes
+         * neither packet size nor any hot-array offset. */
+        uint16_t setup_full_mask;
+    };
     uint32_t x[RDP_PACKET_LANES];
     uint32_t y;
     uint32_t color_address[RDP_PACKET_LANES];

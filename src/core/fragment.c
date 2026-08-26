@@ -277,3 +277,437 @@ sr_result fragment_finish_packet(sr_memory *memory,
     if (result != SR_OK) return result;
     return fragment_write_packet(memory, primitive, packet);
 }
+
+/* Small semantic pieces shared by composed finishers. They mirror the fixed
+ * equations in blender.c, but operate directly on a lane so a selected plan
+ * can fuse alpha, coverage, framebuffer access, dithering, and storage. */
+static SR_ALWAYS_INLINE rdp_color blend_fog_over_pixel_color(
+                                                        rdp_color pixel,
+                                                        rdp_color fog,
+                                                        uint8_t blend_factor)
+{
+    const uint32_t a = (uint32_t)blend_factor >> 3;
+    const uint32_t b = (((uint32_t)0xffu - blend_factor) >> 3) + 1u;
+    pixel.r = (uint8_t)(((uint32_t)fog.r * a +
+                         (uint32_t)pixel.r * b) >> 5);
+    pixel.g = (uint8_t)(((uint32_t)fog.g * a +
+                         (uint32_t)pixel.g * b) >> 5);
+    pixel.b = (uint8_t)(((uint32_t)fog.b * a +
+                         (uint32_t)pixel.b * b) >> 5);
+    return pixel;
+}
+
+static SR_ALWAYS_INLINE rdp_color blend_pixel_over_memory_color(
+                                                        rdp_color pixel,
+                                                        rdp_color memory,
+                                                        uint16_t pixel_alpha)
+{
+    /* The generic final-cycle evaluator bypasses factor quantization at fully
+     * opaque alpha. Preserve that observable edge case exactly. */
+    if (pixel_alpha >= 0xffu) return pixel;
+    const uint32_t a = (uint32_t)pixel_alpha >> 3;
+    const uint32_t b = (((uint32_t)0xffu - pixel_alpha) >> 3) + 1u;
+    pixel.r = (uint8_t)(((uint32_t)pixel.r * a +
+                         (uint32_t)memory.r * b) >> 5);
+    pixel.g = (uint8_t)(((uint32_t)pixel.g * a +
+                         (uint32_t)memory.g * b) >> 5);
+    pixel.b = (uint8_t)(((uint32_t)pixel.b * a +
+                         (uint32_t)memory.b * b) >> 5);
+    return pixel;
+}
+
+static SR_ALWAYS_INLINE rdp_color blend_pixel_memory_alpha_color(
+                                                        rdp_color pixel,
+                                                        rdp_color memory,
+                                                        uint16_t pixel_alpha)
+{
+    const uint32_t a = (uint32_t)pixel_alpha >> 3;
+    /* The RDP forces the low two bits of the quantized memory-alpha factor,
+     * matching evaluate_cycle's framebuffer-blend rule. */
+    const uint32_t b = (((uint32_t)memory.a >> 3) | 3u) + 1u;
+    const uint32_t divisor = a + b;
+    pixel.r = (uint8_t)(((uint32_t)pixel.r * a +
+                         (uint32_t)memory.r * b) / divisor);
+    pixel.g = (uint8_t)(((uint32_t)pixel.g * a +
+                         (uint32_t)memory.g * b) / divisor);
+    pixel.b = (uint8_t)(((uint32_t)pixel.b * a +
+                         (uint32_t)memory.b * b) / divisor);
+    return pixel;
+}
+
+sr_result fragment_finish_opaque16(sr_memory *memory,
+                                   const rdp_primitive_state *primitive,
+                                   rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    const uint16_t present = packet->count >= RDP_PACKET_LANES
+        ? 0xffffu : (uint16_t)((1u << packet->count) - 1u);
+    if (packet->setup_full_mask != present || packet->active_mask != present)
+        return fragment_finish_packet(memory, primitive, packet);
+
+    packet->accepted_mask = present;
+    const uint32_t y = sr_raster_to_pixel(packet->y);
+    for (uint32_t lane = 0; lane < packet->count; lane++) {
+        rdp_color pixel = {
+            (uint8_t)packet->color[0][lane],
+            (uint8_t)packet->color[1][lane],
+            (uint8_t)packet->color[2][lane],
+            0xffu
+        };
+        pixel = dither_rgb(pixel, primitive->fragment.rgb_dither,
+                           sr_raster_to_pixel(packet->x[lane]), y,
+                           packet->noise[lane]);
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
+        const sr_result result = framebuffer_write_color_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], 0u,
+            sample, pixel);
+        if (result != SR_OK) return result;
+    }
+    return SR_OK;
+}
+
+sr_result fragment_finish_opaque32(sr_memory *memory,
+                                   const rdp_primitive_state *primitive,
+                                   rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    const uint16_t present = packet->count >= RDP_PACKET_LANES
+        ? 0xffffu : (uint16_t)((1u << packet->count) - 1u);
+    if (packet->setup_full_mask != present || packet->active_mask != present)
+        return fragment_finish_packet(memory, primitive, packet);
+
+    packet->accepted_mask = present;
+    for (uint32_t lane = 0; lane < packet->count; lane++) {
+        const rdp_color pixel = {
+            (uint8_t)packet->color[0][lane],
+            (uint8_t)packet->color[1][lane],
+            (uint8_t)packet->color[2][lane],
+            0xffu
+        };
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
+        const sr_result result = framebuffer_write_color_address(
+            memory, RDP_SIZE_32BPP, packet->color_address[lane], 0u,
+            sample, pixel);
+        if (result != SR_OK) return result;
+    }
+    return SR_OK;
+}
+
+sr_result fragment_finish_passthrough16(sr_memory *memory,
+                                        const rdp_primitive_state *primitive,
+                                        rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    packet->accepted_mask = packet->active_mask;
+    const rdp_fragment_state *state = &primitive->fragment;
+    const bool clamp_coverage = (state->coverage_dest & 3u) == 0u;
+    const uint32_t y = sr_raster_to_pixel(packet->y);
+    for (uint32_t lane = 0; lane < packet->count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(packet->active_mask & bit)) continue;
+
+        uint32_t final_coverage = 7u;
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
+        if (clamp_coverage) {
+            rdp_memory_pixel memory_pixel;
+            const sr_result read_result = framebuffer_read_memory_address(
+                memory, RDP_SIZE_16BPP, packet->color_address[lane],
+                state->blend.image_read, sample, &memory_pixel);
+            if (read_result != SR_OK) return read_result;
+            final_coverage = packet->coverage[lane] + memory_pixel.coverage;
+            if (final_coverage > 7u) final_coverage = 7u;
+        }
+
+        rdp_color pixel = {
+            (uint8_t)packet->color[0][lane],
+            (uint8_t)packet->color[1][lane],
+            (uint8_t)packet->color[2][lane],
+            (uint8_t)((final_coverage << 5) | 0x1fu)
+        };
+        pixel = dither_rgb(pixel, state->rgb_dither,
+                           sr_raster_to_pixel(packet->x[lane]), y,
+                           packet->noise[lane]);
+        const sr_result write_result = framebuffer_write_color_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], 0u,
+            sample, pixel);
+        if (write_result != SR_OK) return write_result;
+    }
+    return SR_OK;
+}
+
+sr_result fragment_finish_pixel_over_memory16(
+                                        sr_memory *memory,
+                                        const rdp_primitive_state *primitive,
+                                        rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    sr_result result = fragment_apply_alpha_packet(primitive, packet);
+    if (result != SR_OK) return result;
+
+    const rdp_fragment_state *state = &primitive->fragment;
+    const uint16_t active = packet->accepted_mask;
+    const uint32_t y = sr_raster_to_pixel(packet->y);
+    for (uint32_t lane = 0; lane < packet->count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(active & bit)) continue;
+
+        rdp_color pixel = {
+            (uint8_t)packet->color[0][lane],
+            (uint8_t)packet->color[1][lane],
+            (uint8_t)packet->color[2][lane],
+            (uint8_t)packet->color[3][lane]
+        };
+        rdp_memory_pixel memory_pixel;
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
+        result = framebuffer_read_memory_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane],
+            state->blend.image_read, sample, &memory_pixel);
+        if (result != SR_OK) return result;
+
+        pixel = blend_pixel_over_memory_color(
+            pixel, memory_pixel.color, packet->alpha[lane]);
+
+        uint32_t final_coverage;
+        switch (state->coverage_dest & 3u) {
+        case 0:
+            final_coverage = packet->coverage[lane] + memory_pixel.coverage;
+            if (final_coverage > 7u) final_coverage = 7u;
+            break;
+        case 1:
+            final_coverage =
+                (packet->coverage[lane] + memory_pixel.coverage) & 7u;
+            break;
+        case 2:
+            final_coverage = 7u;
+            break;
+        default:
+            final_coverage = memory_pixel.coverage;
+            break;
+        }
+        pixel.a = (uint8_t)((final_coverage << 5) | 0x1fu);
+        pixel = dither_rgb(pixel, state->rgb_dither,
+                           sr_raster_to_pixel(packet->x[lane]), y,
+                           packet->noise[lane]);
+        result = framebuffer_write_color_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], 0u,
+            sample, pixel);
+        if (result != SR_OK) return result;
+    }
+    return SR_OK;
+}
+
+sr_result fragment_finish_fog_shade16(sr_memory *memory,
+                                      const rdp_primitive_state *primitive,
+                                      rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    /* Cycle 0 is fog * shade-alpha + pixel * (1 - shade-alpha). The selected
+     * states cannot enable the final cycle, read memory, reject on alpha, or
+     * preserve geometric coverage, so sparse packets are safe as-is. */
+    packet->accepted_mask = packet->active_mask;
+    const rdp_fragment_state *state = &primitive->fragment;
+    const rdp_color fog = state->blend.fog_color;
+    const uint32_t y = sr_raster_to_pixel(packet->y);
+    for (uint32_t lane = 0; lane < packet->count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(packet->active_mask & bit)) continue;
+
+        rdp_color pixel = {
+            (uint8_t)packet->color[0][lane],
+            (uint8_t)packet->color[1][lane],
+            (uint8_t)packet->color[2][lane],
+            0xffu
+        };
+        pixel = blend_fog_over_pixel_color(
+            pixel, fog, (uint8_t)packet->shade[3][lane]);
+        pixel = dither_rgb(pixel, state->rgb_dither,
+                           sr_raster_to_pixel(packet->x[lane]), y,
+                           packet->noise[lane]);
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
+        const sr_result result = framebuffer_write_color_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], 0u,
+            sample, pixel);
+        if (result != SR_OK) return result;
+    }
+    return SR_OK;
+}
+
+sr_result fragment_finish_fog_shade_over_memory16(
+                                      sr_memory *memory,
+                                      const rdp_primitive_state *primitive,
+                                      rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    packet->accepted_mask = packet->active_mask;
+    const rdp_fragment_state *state = &primitive->fragment;
+    const rdp_color fog = state->blend.fog_color;
+    const uint32_t y = sr_raster_to_pixel(packet->y);
+    for (uint32_t lane = 0; lane < packet->count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(packet->active_mask & bit)) continue;
+
+        const uint32_t coverage = packet->coverage[lane];
+        uint16_t pixel_alpha = (uint16_t)(coverage << 5);
+        if (pixel_alpha > 0xffu) pixel_alpha = 0xffu;
+
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
+        rdp_memory_pixel memory_pixel;
+        sr_result result = framebuffer_read_memory_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], true,
+            sample, &memory_pixel);
+        if (result != SR_OK) return result;
+
+        const bool overflow =
+            ((coverage + memory_pixel.coverage) & 8u) != 0u;
+        const bool farther = (packet->depth_farther_mask & bit) != 0u;
+        const bool blend_enable = !overflow && farther;
+
+        rdp_color pixel = {
+            (uint8_t)packet->color[0][lane],
+            (uint8_t)packet->color[1][lane],
+            (uint8_t)packet->color[2][lane],
+            (uint8_t)packet->color[3][lane]
+        };
+        pixel = blend_fog_over_pixel_color(
+            pixel, fog, (uint8_t)packet->shade[3][lane]);
+        /* ALPHA_CVG_SELECT produces multiples of 32 below full coverage, so
+         * the generic normalized final cycle has an exact divisor of 32. */
+        if (blend_enable)
+            pixel = blend_pixel_over_memory_color(
+                pixel, memory_pixel.color, pixel_alpha);
+
+        uint32_t final_coverage = blend_enable
+            ? coverage + memory_pixel.coverage : coverage - 1u;
+        if (final_coverage > 7u) final_coverage = 7u;
+        pixel.a = (uint8_t)((final_coverage << 5) | 0x1fu);
+        pixel = dither_rgb(pixel, state->rgb_dither,
+                           sr_raster_to_pixel(packet->x[lane]), y,
+                           packet->noise[lane]);
+        result = framebuffer_write_color_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], 0u,
+            sample, pixel);
+        if (result != SR_OK) return result;
+    }
+    return SR_OK;
+}
+
+sr_result fragment_finish_fog_shade_over_memory_alpha16(
+                                      sr_memory *memory,
+                                      const rdp_primitive_state *primitive,
+                                      rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    packet->accepted_mask = packet->active_mask;
+    const rdp_fragment_state *state = &primitive->fragment;
+    const rdp_color fog = state->blend.fog_color;
+    const uint32_t y = sr_raster_to_pixel(packet->y);
+    for (uint32_t lane = 0; lane < packet->count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(packet->active_mask & bit)) continue;
+
+        const uint32_t coverage = packet->coverage[lane];
+        uint16_t pixel_alpha = (uint16_t)(coverage << 5);
+        if (pixel_alpha > 0xffu) pixel_alpha = 0xffu;
+
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
+        rdp_memory_pixel memory_pixel;
+        sr_result result = framebuffer_read_memory_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], true,
+            sample, &memory_pixel);
+        if (result != SR_OK) return result;
+
+        const bool overflow =
+            ((coverage + memory_pixel.coverage) & 8u) != 0u;
+        const bool farther = (packet->depth_farther_mask & bit) != 0u;
+        const bool blend_enable = !overflow && farther;
+
+        rdp_color pixel = {
+            (uint8_t)packet->color[0][lane],
+            (uint8_t)packet->color[1][lane],
+            (uint8_t)packet->color[2][lane],
+            (uint8_t)packet->color[3][lane]
+        };
+        pixel = blend_fog_over_pixel_color(
+            pixel, fog, (uint8_t)packet->shade[3][lane]);
+        if (blend_enable)
+            pixel = blend_pixel_memory_alpha_color(
+                pixel, memory_pixel.color, pixel_alpha);
+
+        uint32_t final_coverage = blend_enable
+            ? coverage + memory_pixel.coverage : coverage - 1u;
+        if (final_coverage > 7u) final_coverage = 7u;
+        pixel.a = (uint8_t)((final_coverage << 5) | 0x1fu);
+        pixel = dither_rgb(pixel, state->rgb_dither,
+                           sr_raster_to_pixel(packet->x[lane]), y,
+                           packet->noise[lane]);
+        result = framebuffer_write_color_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], 0u,
+            sample, pixel);
+        if (result != SR_OK) return result;
+    }
+    return SR_OK;
+}
+
+sr_result fragment_finish_fog_constant_over_memory16(
+                                      sr_memory *memory,
+                                      const rdp_primitive_state *primitive,
+                                      rdp_fragment_block *packet)
+{
+    if (!memory || !primitive || !packet || packet->count > RDP_PACKET_LANES)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    packet->accepted_mask = packet->active_mask;
+    const rdp_fragment_state *state = &primitive->fragment;
+    const rdp_color fog = state->blend.fog_color;
+    const uint32_t y = sr_raster_to_pixel(packet->y);
+    for (uint32_t lane = 0; lane < packet->count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(packet->active_mask & bit)) continue;
+
+        const uint32_t dithered_alpha =
+            (uint32_t)packet->color[3][lane] + (packet->noise[lane] & 7u);
+        const uint16_t pixel_alpha = (uint16_t)(dithered_alpha > 0xffu
+            ? 0xffu : dithered_alpha);
+
+        rdp_color pixel = {
+            (uint8_t)packet->color[0][lane],
+            (uint8_t)packet->color[1][lane],
+            (uint8_t)packet->color[2][lane],
+            (uint8_t)packet->color[3][lane]
+        };
+        pixel = blend_fog_over_pixel_color(pixel, fog, fog.a);
+
+        const uint32_t sample = sr_sample_of(packet->x[lane], packet->y);
+        rdp_memory_pixel memory_pixel;
+        sr_result result = framebuffer_read_memory_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], true,
+            sample, &memory_pixel);
+        if (result != SR_OK) return result;
+        pixel = blend_pixel_over_memory_color(
+            pixel, memory_pixel.color, pixel_alpha);
+
+        pixel.a = 0xffu;
+        pixel = dither_rgb(pixel, state->rgb_dither,
+                           sr_raster_to_pixel(packet->x[lane]), y,
+                           packet->noise[lane]);
+        result = framebuffer_write_color_address(
+            memory, RDP_SIZE_16BPP, packet->color_address[lane], 0u,
+            sample, pixel);
+        if (result != SR_OK) return result;
+    }
+    return SR_OK;
+}

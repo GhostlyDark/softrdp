@@ -9,7 +9,7 @@
 
 static uint8_t compile_cycle(const rdp_blender_cycle *cycle)
 {
-    /* These are the two general RDP fog equations. Keeping them as compiled
+    /* These are common RDP fog equations. Keeping them as compiled
      * blender operations removes four selector branches from every fogged
      * fragment without creating a separate rendering path. */
     if (cycle->color_a == 3u && cycle->factor_a == 2u &&
@@ -18,6 +18,18 @@ static uint8_t compile_cycle(const rdp_blender_cycle *cycle)
     if (cycle->color_a == 0u && cycle->factor_a == 1u &&
         cycle->color_b == 3u && cycle->factor_b == 0u)
         return RDP_BLEND_OP_FOG_ALPHA;
+    if (cycle->color_a == 3u && cycle->factor_a == 1u &&
+        cycle->color_b == 0u && cycle->factor_b == 0u)
+        return RDP_BLEND_OP_FOG_CONSTANT_ALPHA;
+    if (cycle->color_a == 0u && cycle->factor_a == 3u &&
+        cycle->color_b == 0u && cycle->factor_b == 2u)
+        return RDP_BLEND_OP_PIXEL_PASSTHROUGH;
+    if (cycle->color_a == 0u && cycle->factor_a == 0u &&
+        cycle->color_b == 1u && cycle->factor_b == 0u)
+        return RDP_BLEND_OP_PIXEL_OVER_MEMORY;
+    if (cycle->color_a == 0u && cycle->factor_a == 0u &&
+        cycle->color_b == 1u && cycle->factor_b == 1u)
+        return RDP_BLEND_OP_PIXEL_MEMORY_ALPHA;
     return RDP_BLEND_OP_GENERIC;
 }
 
@@ -100,7 +112,15 @@ static rdp_color evaluate_cycle(const rdp_blend_state *s,
         y = s->fog_color;
         raw_a = s->fog_color.a;
         break;
+    case RDP_BLEND_OP_FOG_CONSTANT_ALPHA:
+        x = s->fog_color;
+        y = pixel;
+        raw_a = s->fog_color.a;
+        break;
     default:
+        /* Other compiled operations are planning metadata. The generic
+         * evaluator intentionally retains the selector implementation as its
+         * exact fallback rather than growing another set of equation paths. */
         x = color_source(c->color_a, s, pixel, memory);
         y = color_source(c->color_b, s, pixel, memory);
         raw_a = factor_a(c->factor_a, s, pixel_alpha, shade_alpha);

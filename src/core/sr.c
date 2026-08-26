@@ -2,6 +2,8 @@
 
 #include "rdp_commands.h"
 #include "combiner.h"
+#include "fragment.h"
+#include "fragment_profile_internal.h"
 #include "pipeline.h"
 #include "rdp_memory.h"
 #include "rdp_state.h"
@@ -645,6 +647,8 @@ sr_context *sr_create(const sr_host_interface *host)
     vi_init(&ctx->vi);
     ctx->scissor_yhi = 480u << 2;  /* matches rdp_state_init's scissor default */
     pipeline_compile_cache_reset();
+    if (g_live_contexts == 0u)
+        fragment_profile_reset();
     g_live_contexts++;
     return ctx;
 }
@@ -892,6 +896,7 @@ sr_debug_stats sr_get_debug_stats(const sr_context *ctx)
 
     if (ctx) {
         stats = ctx->debug;
+        stats.fragment_profile = fragment_profile_snapshot();
     }
 
     return stats;

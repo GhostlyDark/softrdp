@@ -410,6 +410,40 @@ static bool start_runtime(void)
 static void stop_runtime(void)
 {
     pj64_dump_detach();
+#if SOFTRDP_FRAGMENT_PROFILE
+    if (g_context) {
+        const sr_debug_stats stats = sr_get_debug_stats(g_context);
+        const sr_fragment_profile *profile = &stats.fragment_profile;
+        FILE *counter_file = fopen("softrdp_fragment_profile.log", "w");
+        if (counter_file) {
+            fprintf(counter_file,
+                    "total_fragment_pixels=%llu generic_pixels=%llu "
+                    "opaque16_pixels=%llu passthrough16_pixels=%llu "
+                    "opaque32_pixels=%llu pixel_over_memory16_pixels=%llu "
+                    "fog_shade16_pixels=%llu "
+                    "fog_shade_over_memory16_pixels=%llu "
+                    "fog_shade_over_memory_alpha16_pixels=%llu "
+                    "fog_constant_over_memory16_pixels=%llu "
+                    "fallback_pixels=%llu specialized_pixels=%llu\n",
+                    (unsigned long long)profile->census.active_pixels,
+                    (unsigned long long)profile->generic_pixels,
+                    (unsigned long long)profile->opaque16_pixels,
+                    (unsigned long long)profile->passthrough16_pixels,
+                    (unsigned long long)profile->opaque32_pixels,
+                    (unsigned long long)profile->pixel_over_memory16_pixels,
+                    (unsigned long long)profile->fog_shade16_pixels,
+                    (unsigned long long)
+                        profile->fog_shade_over_memory16_pixels,
+                    (unsigned long long)
+                        profile->fog_shade_over_memory_alpha16_pixels,
+                    (unsigned long long)
+                        profile->fog_constant_over_memory16_pixels,
+                    (unsigned long long)profile->fallback_pixels,
+                    (unsigned long long)profile->specialized_pixels);
+            fclose(counter_file);
+        }
+    }
+#endif
     if (g_runtime_started || pj64_log_is_open()) {
         pj64_log_printf("stop_runtime rdp_calls=%u update_calls=%u uploaded_frames=%u",
                           g_process_rdp_calls,

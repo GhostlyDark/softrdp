@@ -104,6 +104,7 @@ SCALED_SRCS := \
 	src/core/combiner.c \
 	src/core/blender.c \
 	src/core/fragment.c \
+	src/core/fragment_profile.c \
 	src/core/raster.c \
 	src/core/raster_coverage.c \
 	src/core/tmem.c \

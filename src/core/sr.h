@@ -3,6 +3,7 @@
 
 #include "sr_defs.h"
 #include "sr_host.h"
+#include "fragment_profile.h"
 #include <stddef.h>
 
 typedef struct sr_context sr_context;
@@ -69,6 +70,7 @@ typedef struct sr_debug_stats {
     uint32_t scanout_state;
     uint32_t scanout_width;
     uint32_t scanout_height;
+    sr_fragment_profile fragment_profile;
 } sr_debug_stats;
 
 sr_context *sr_create(const sr_host_interface *host);

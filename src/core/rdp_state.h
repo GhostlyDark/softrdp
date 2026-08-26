@@ -138,7 +138,14 @@ typedef struct rdp_blender_cycle {
 typedef enum rdp_blender_op {
     RDP_BLEND_OP_GENERIC = 0,
     RDP_BLEND_OP_FOG_SHADE_ALPHA,
-    RDP_BLEND_OP_FOG_ALPHA
+    RDP_BLEND_OP_FOG_ALPHA,
+    RDP_BLEND_OP_FOG_CONSTANT_ALPHA,
+    /* pixel * 0 + pixel * 1 */
+    RDP_BLEND_OP_PIXEL_PASSTHROUGH,
+    /* pixel * pixel_alpha + memory * (1 - pixel_alpha) */
+    RDP_BLEND_OP_PIXEL_OVER_MEMORY,
+    /* pixel * pixel_alpha + memory * memory_alpha */
+    RDP_BLEND_OP_PIXEL_MEMORY_ALPHA
 } rdp_blender_op;
 
 enum {

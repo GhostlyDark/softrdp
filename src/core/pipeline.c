@@ -12,8 +12,47 @@
 #include "rdp_memory.h"
 #include "tmem.h"
 #include "fragment.h"
+#if SOFTRDP_FRAGMENT_PROFILE
+#include "fragment_profile_internal.h"
+#endif
 
 #define SR_ALWAYS_INLINE __attribute__((always_inline)) inline
+
+/* Direct enum dispatch is deliberately retained here. It gives the planner an
+ * extensible operation boundary without imposing an indirect call on every
+ * packet, and lets LTO see the generic fallback. */
+static SR_ALWAYS_INLINE sr_result finish_fragment_block(
+                                      sr_memory *memory,
+                                      const rdp_primitive_state *primitive,
+                                      rdp_fragment_block *packet)
+{
+#if SOFTRDP_FRAGMENT_FINISHERS
+    switch (primitive->block_plan.fragment_finish) {
+    case RDP_FRAGMENT_FINISH_OPAQUE16:
+        return fragment_finish_opaque16(memory, primitive, packet);
+    case RDP_FRAGMENT_FINISH_PASSTHROUGH16:
+        return fragment_finish_passthrough16(memory, primitive, packet);
+    case RDP_FRAGMENT_FINISH_OPAQUE32:
+        return fragment_finish_opaque32(memory, primitive, packet);
+    case RDP_FRAGMENT_FINISH_PIXEL_OVER_MEMORY16:
+        return fragment_finish_pixel_over_memory16(memory, primitive, packet);
+    case RDP_FRAGMENT_FINISH_FOG_SHADE16:
+        return fragment_finish_fog_shade16(memory, primitive, packet);
+    case RDP_FRAGMENT_FINISH_FOG_SHADE_OVER_MEMORY16:
+        return fragment_finish_fog_shade_over_memory16(
+            memory, primitive, packet);
+    case RDP_FRAGMENT_FINISH_FOG_SHADE_OVER_MEMORY_ALPHA16:
+        return fragment_finish_fog_shade_over_memory_alpha16(
+            memory, primitive, packet);
+    case RDP_FRAGMENT_FINISH_FOG_CONSTANT_OVER_MEMORY16:
+        return fragment_finish_fog_constant_over_memory16(
+            memory, primitive, packet);
+    default:
+        break;
+    }
+#endif
+    return fragment_finish_packet(memory, primitive, packet);
+}
 
 pipeline_outputs pipeline_combine_pixel(const rdp_color_pipeline_state *state, const pipeline_inputs *inputs)
 {
@@ -656,6 +695,7 @@ static void setup_triangle_full_block(sr_memory *memory,
 {
     block->count = count;
     block->active_mask = count == RDP_PACKET_LANES ? 0xffffu : (uint16_t)((1u << count) - 1u);
+    block->setup_full_mask = block->active_mask;
     block->depth_farther_mask = 0xffffu;
     block->y = (uint32_t)cursor->y;
     memset(block->coverage, 8, count * sizeof(block->coverage[0]));
@@ -726,6 +766,7 @@ static void setup_triangle_edge_block(sr_memory *memory,
 {
     const rdp_span_work start = *cursor;
     setup_triangle_full_block(memory, primitive, cursor, count, block);
+    block->setup_full_mask = 0u;
 
     const raster_decoded_triangle *decoded = &primitive->triangle;
     /* Same raster-step derivatives the full block uses. Getting these wrong
@@ -918,14 +959,20 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
         if (block.active_mask == 0u) continue;
 
         rdp_combiner_evaluate_packet(color_pipeline, &block);
-        sr_result result = fragment_apply_alpha_packet(primitive, &block);
-        if (result != SR_OK) return result;
+#if SOFTRDP_FRAGMENT_PROFILE
+        fragment_profile_record(primitive, &block);
+#endif
+        sr_result result;
         if ((primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) && depth_late) {
+            result = fragment_apply_alpha_packet(primitive, &block);
+            if (result != SR_OK) return result;
             result = pipeline_depth_stage(memory, primitive, &block,
                                           &block.accepted_mask, depth_results);
             if (result != SR_OK) return result;
+            result = fragment_write_packet(memory, primitive, &block);
+        } else {
+            result = finish_fragment_block(memory, primitive, &block);
         }
-        result = fragment_write_packet(memory, primitive, &block);
         if (result != SR_OK) return result;
         if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {
             for (uint32_t lane = 0; lane < count; lane++) {
@@ -971,6 +1018,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
         const int packet_x0 = work->x_begin + (int)offset;
         const bool full_packet = packet_x0 >= work->coverage.full_x0 &&
             packet_x0 + (int)count - 1 <= work->coverage.full_x1;
+        packet.setup_full_mask = full_packet ? live_mask : 0u;
         for (uint32_t lane = 0; lane < count; lane++) {
             if (full_packet) {
                 packet.coverage[lane] = 8u;
@@ -1122,14 +1170,20 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
 
         rdp_combiner_evaluate_packet(color, &packet);
         packet.active_mask = live_mask;
-        sr_result result = fragment_apply_alpha_packet(primitive, &packet);
-        if (result != SR_OK) return result;
+#if SOFTRDP_FRAGMENT_PROFILE
+        fragment_profile_record(primitive, &packet);
+#endif
+        sr_result result;
         if ((primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) && depth_late) {
+            result = fragment_apply_alpha_packet(primitive, &packet);
+            if (result != SR_OK) return result;
             result = pipeline_depth_stage(memory, primitive, &packet,
                                           &packet.accepted_mask, depth_results);
             if (result != SR_OK) return result;
+            result = fragment_write_packet(memory, primitive, &packet);
+        } else {
+            result = finish_fragment_block(memory, primitive, &packet);
         }
-        result = fragment_write_packet(memory, primitive, &packet);
         if (result != SR_OK) return result;
         if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {
             for (uint32_t lane = 0; lane < count; lane++) {

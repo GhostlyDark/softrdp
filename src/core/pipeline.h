@@ -103,6 +103,20 @@ typedef enum rdp_block_framebuffer_kind {
     RDP_BLOCK_FRAMEBUFFER_32
 } rdp_block_framebuffer_kind;
 
+typedef struct rdp_primitive_state rdp_primitive_state;
+
+typedef enum rdp_fragment_finish_kind {
+    RDP_FRAGMENT_FINISH_GENERIC = 0,
+    RDP_FRAGMENT_FINISH_OPAQUE16,
+    RDP_FRAGMENT_FINISH_OPAQUE32,
+    RDP_FRAGMENT_FINISH_PASSTHROUGH16,
+    RDP_FRAGMENT_FINISH_PIXEL_OVER_MEMORY16,
+    RDP_FRAGMENT_FINISH_FOG_SHADE16,
+    RDP_FRAGMENT_FINISH_FOG_SHADE_OVER_MEMORY16,
+    RDP_FRAGMENT_FINISH_FOG_SHADE_OVER_MEMORY_ALPHA16,
+    RDP_FRAGMENT_FINISH_FOG_CONSTANT_OVER_MEMORY16
+} rdp_fragment_finish_kind;
+
 /* Primitive-constant execution metadata consumed once per fragment block. */
 typedef struct rdp_block_plan {
     uint32_t stages;
@@ -110,15 +124,18 @@ typedef struct rdp_block_plan {
     rdp_block_coord_kind coordinates;
     rdp_block_depth_kind depth;
     rdp_block_framebuffer_kind framebuffer;
+    rdp_fragment_finish_kind fragment_finish;
 } rdp_block_plan;
-
-typedef struct rdp_primitive_state rdp_primitive_state;
 
 /*
  * A draw-local snapshot of register-derived state. The command processor owns
  * mutable RDP registers; span rendering only sees this immutable value.
  */
 struct rdp_primitive_state {
+#if SOFTRDP_FRAGMENT_PROFILE
+    /* Worker-local slot used only by the optional fragment profiler. */
+    uint32_t fragment_profile_worker;
+#endif
     rdp_framebuffer_state framebuffer;
     rdp_texture_sample_state texture;
     rdp_texture_sample_state texture_cycle1;
