@@ -28,6 +28,11 @@ typedef struct sr_fragment_census {
 } sr_fragment_census;
 
 typedef struct sr_fragment_profile {
+    uint64_t combiner_total_lanes;
+    uint64_t combiner_generic_lanes;
+    uint64_t combiner_texel0_shade_lanes;
+    uint64_t combiner_texel0_passthrough_lanes;
+    uint64_t combiner_specialized_lanes;
     uint64_t generic_pixels;
     uint64_t opaque16_pixels;
     uint64_t passthrough16_pixels;

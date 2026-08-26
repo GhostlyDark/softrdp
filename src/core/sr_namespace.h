@@ -58,6 +58,7 @@
 #define pipeline_compile_rectangle SR_NS(pipeline_compile_rectangle)
 #define pipeline_compile_triangle SR_NS(pipeline_compile_triangle)
 #define pipeline_compile_triangle_cached SR_NS(pipeline_compile_triangle_cached)
+#define rdp_combiner_compile_operation SR_NS(rdp_combiner_compile_operation)
 #define pipeline_render_copy_rectangle_span SR_NS(pipeline_render_copy_rectangle_span)
 #define pipeline_render_rectangle_span SR_NS(pipeline_render_rectangle_span)
 #define pipeline_render_triangle_span SR_NS(pipeline_render_triangle_span)

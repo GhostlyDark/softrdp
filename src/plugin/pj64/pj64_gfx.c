@@ -417,6 +417,10 @@ static void stop_runtime(void)
         FILE *counter_file = fopen("softrdp_fragment_profile.log", "w");
         if (counter_file) {
             fprintf(counter_file,
+                    "combiner_total_lanes=%llu combiner_generic_lanes=%llu "
+                    "combiner_texel0_shade_lanes=%llu "
+                    "combiner_texel0_passthrough_lanes=%llu "
+                    "combiner_specialized_lanes=%llu "
                     "total_fragment_pixels=%llu generic_pixels=%llu "
                     "opaque16_pixels=%llu passthrough16_pixels=%llu "
                     "opaque32_pixels=%llu pixel_over_memory16_pixels=%llu "
@@ -425,6 +429,12 @@ static void stop_runtime(void)
                     "fog_shade_over_memory_alpha16_pixels=%llu "
                     "fog_constant_over_memory16_pixels=%llu "
                     "fallback_pixels=%llu specialized_pixels=%llu\n",
+                    (unsigned long long)profile->combiner_total_lanes,
+                    (unsigned long long)profile->combiner_generic_lanes,
+                    (unsigned long long)profile->combiner_texel0_shade_lanes,
+                    (unsigned long long)
+                        profile->combiner_texel0_passthrough_lanes,
+                    (unsigned long long)profile->combiner_specialized_lanes,
                     (unsigned long long)profile->census.active_pixels,
                     (unsigned long long)profile->generic_pixels,
                     (unsigned long long)profile->opaque16_pixels,

@@ -207,6 +207,8 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
     primitive->color.key_scale = registers->key_scale;
     primitive->color.cycle_type = registers->other_modes.cycle_type;
     primitive->color.two_cycle = registers->other_modes.cycle_type == RDP_CYCLE_2;
+    primitive->color.operation = rdp_combiner_compile_operation(
+        &primitive->color.program, primitive->color.two_cycle);
     primitive->color.primitive_lod_fraction = registers->primitive_lod_fraction;
     const uint8_t cycle1_inputs =
         pipeline_combiner_cycle_mask(&registers->combiner.cycle[1]);

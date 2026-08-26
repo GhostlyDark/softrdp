@@ -131,6 +131,17 @@ typedef struct rdp_combiner_program {
     uint8_t input_mask;
 } rdp_combiner_program;
 
+/* Effective packet operations compiled from one- or two-cycle mux programs.
+ * They are independent of the fragment finisher, so every recognized combiner
+ * continues to compose with every framebuffer/blender path. */
+typedef enum rdp_combiner_operation {
+    RDP_COMBINER_OP_GENERIC = 0,
+    /* RGB = texel0 * shade; alpha = shade alpha. */
+    RDP_COMBINER_OP_TEXEL0_SHADE_RGB_SHADE_ALPHA,
+    /* RGBA = texel0. */
+    RDP_COMBINER_OP_TEXEL0_PASSTHROUGH
+} rdp_combiner_operation;
+
 typedef struct rdp_blender_cycle {
     uint8_t color_a, factor_a, color_b, factor_b;
 } rdp_blender_cycle;
@@ -290,6 +301,7 @@ typedef struct rdp_depth_state {
 
 typedef struct rdp_color_pipeline_state {
     rdp_combiner_program program;
+    rdp_combiner_operation operation;
     rdp_color primitive_color;
     rdp_color environment_color;
     rdp_color key_center;
