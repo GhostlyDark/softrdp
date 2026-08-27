@@ -37,6 +37,8 @@
 
 #define fragment_apply_alpha_packet SR_NS(fragment_apply_alpha_packet)
 #define fragment_finish_packet SR_NS(fragment_finish_packet)
+#define fragment_fast_compile SR_NS(fragment_fast_compile)
+#define fragment_fast_finish_packet SR_NS(fragment_fast_finish_packet)
 #define fragment_finish_opaque16 SR_NS(fragment_finish_opaque16)
 #define fragment_finish_opaque32 SR_NS(fragment_finish_opaque32)
 #define fragment_finish_passthrough16 SR_NS(fragment_finish_passthrough16)
@@ -75,6 +77,7 @@
 #define rdp_combiner_decode SR_NS(rdp_combiner_decode)
 #define rdp_combiner_evaluate SR_NS(rdp_combiner_evaluate)
 #define rdp_combiner_evaluate_packet SR_NS(rdp_combiner_evaluate_packet)
+#define rdp_combiner_evaluate_packet_generic SR_NS(rdp_combiner_evaluate_packet_generic)
 #define rdp_combiner_make_passthrough SR_NS(rdp_combiner_make_passthrough)
 #define rdp_command_is_draw SR_NS(rdp_command_is_draw)
 #define rdp_command_name SR_NS(rdp_command_name)

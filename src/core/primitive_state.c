@@ -1,4 +1,6 @@
 #include "pipeline.h"
+#include "combiner_fast.h"
+#include "fragment_fast.h"
 
 #include "tmem.h"
 
@@ -273,121 +275,6 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
     primitive->tmem = tmem;
 }
 
-static rdp_fragment_finish_kind compile_fragment_finish(
-                                      const rdp_primitive_state *primitive,
-                                      const rdp_block_plan *plan)
-{
-    const rdp_blend_state *blend = &primitive->fragment.blend;
-    const rdp_blender_cycle *final =
-        &blend->program.cycle[blend->final_cycle];
-    const rdp_blender_op operation =
-        (rdp_blender_op)blend->program.operation[blend->final_cycle];
-
-    /* A constant-fog first cycle followed by forced framebuffer blending. The
-     * noise alpha mode is fused because it is the only per-pixel alpha work in
-     * this otherwise fixed operation chain. */
-    if (plan->framebuffer == RDP_BLOCK_FRAMEBUFFER_16 &&
-        blend->cycle_count == 2u &&
-        blend->program.operation[0] == RDP_BLEND_OP_FOG_CONSTANT_ALPHA &&
-        blend->program.operation[1] == RDP_BLEND_OP_PIXEL_OVER_MEMORY &&
-        blend->force_blend && blend->image_read && !blend->alpha_compare &&
-        !primitive->fragment.antialias &&
-        !primitive->fragment.cvg_times_alpha &&
-        !primitive->fragment.alpha_cvg_select &&
-        !primitive->fragment.color_on_cvg &&
-        (primitive->fragment.coverage_dest & 3u) == 2u &&
-        primitive->fragment.alpha_dither == 2u &&
-        !(plan->stages & RDP_BLOCK_STAGE_DEPTH_LATE))
-        return RDP_FRAGMENT_FINISH_FOG_CONSTANT_OVER_MEMORY16;
-
-    /* This edge path always fogs in cycle 0, then conditionally blends that
-     * result over memory according to antialias coverage. Both equations are
-     * semantic blender operations; the remaining predicates describe the
-     * coverage plumbing fused by the finisher. */
-    if (plan->framebuffer == RDP_BLOCK_FRAMEBUFFER_16 &&
-        blend->cycle_count == 2u &&
-        blend->program.operation[0] == RDP_BLEND_OP_FOG_SHADE_ALPHA &&
-        blend->program.operation[1] == RDP_BLEND_OP_PIXEL_OVER_MEMORY &&
-        !blend->force_blend && blend->image_read && !blend->alpha_compare &&
-        primitive->fragment.antialias &&
-        !primitive->fragment.cvg_times_alpha &&
-        primitive->fragment.alpha_cvg_select &&
-        !primitive->fragment.color_on_cvg &&
-        (primitive->fragment.coverage_dest & 3u) == 0u &&
-        !(plan->stages & RDP_BLOCK_STAGE_DEPTH_LATE))
-        return RDP_FRAGMENT_FINISH_FOG_SHADE_OVER_MEMORY16;
-
-    /* The same coverage-controlled fog chain with memory alpha as the final
-     * B factor. This is a distinct semantic equation rather than a raw tuple
-     * specialization, so other planners can reuse it independently. */
-    if (plan->framebuffer == RDP_BLOCK_FRAMEBUFFER_16 &&
-        blend->cycle_count == 2u &&
-        blend->program.operation[0] == RDP_BLEND_OP_FOG_SHADE_ALPHA &&
-        blend->program.operation[1] == RDP_BLEND_OP_PIXEL_MEMORY_ALPHA &&
-        !blend->force_blend && blend->image_read && !blend->alpha_compare &&
-        primitive->fragment.antialias &&
-        !primitive->fragment.cvg_times_alpha &&
-        primitive->fragment.alpha_cvg_select &&
-        !primitive->fragment.color_on_cvg &&
-        (primitive->fragment.coverage_dest & 3u) == 0u &&
-        !(plan->stages & RDP_BLOCK_STAGE_DEPTH_LATE))
-        return RDP_FRAGMENT_FINISH_FOG_SHADE_OVER_MEMORY_ALPHA16;
-
-    /* The same fog-shade operation appears either as a forced one-cycle blend
-     * or as cycle 0 followed by an unconditionally bypassed final cycle. Both
-     * reduce to the same semantic lane operation and can share one finisher.
-     * ALPHA_CVG_SELECT is harmless: neither the fog factor nor forced-full
-     * output coverage consumes the selected alpha. */
-    const bool fog_shade_one_cycle = blend->cycle_count == 1u &&
-        blend->force_blend && operation == RDP_BLEND_OP_FOG_SHADE_ALPHA;
-    const bool fog_shade_two_cycle = blend->cycle_count == 2u &&
-        !blend->force_blend &&
-        blend->program.operation[0] == RDP_BLEND_OP_FOG_SHADE_ALPHA &&
-        blend->program.cycle[1].color_a == 0u;
-    if (plan->framebuffer == RDP_BLOCK_FRAMEBUFFER_16 &&
-        (fog_shade_one_cycle || fog_shade_two_cycle) &&
-        !blend->alpha_compare &&
-        !primitive->fragment.antialias &&
-        !primitive->fragment.cvg_times_alpha &&
-        !primitive->fragment.color_on_cvg && !blend->image_read &&
-        (primitive->fragment.coverage_dest & 3u) == 2u &&
-        !(plan->stages & RDP_BLOCK_STAGE_DEPTH_LATE))
-        return RDP_FRAGMENT_FINISH_FOG_SHADE16;
-
-    /* This operation retains the generic alpha and coverage stages; only its
-     * known blend equation and 16-bit store are fused. */
-    if (plan->framebuffer == RDP_BLOCK_FRAMEBUFFER_16 &&
-        blend->cycle_count == 1u && blend->force_blend &&
-        operation == RDP_BLEND_OP_PIXEL_OVER_MEMORY &&
-        !primitive->fragment.color_on_cvg &&
-        !(plan->stages & RDP_BLOCK_STAGE_DEPTH_LATE))
-        return RDP_FRAGMENT_FINISH_PIXEL_OVER_MEMORY16;
-
-    /* Direct stores bypass alpha, selector evaluation and generic coverage.
-     * Opaque finishers accept only dense packets at execution time; the
-     * passthrough equation remains valid for sparse and edge packets. */
-    const uint8_t coverage_dest = primitive->fragment.coverage_dest & 3u;
-    const bool direct = blend->cycle_count == 1u && !blend->alpha_compare &&
-        !primitive->fragment.cvg_times_alpha &&
-        !primitive->fragment.color_on_cvg &&
-        (coverage_dest == 0u || coverage_dest == 2u) &&
-        final->color_a == 0u &&
-        !(plan->stages & RDP_BLOCK_STAGE_DEPTH_LATE);
-    if (!direct) return RDP_FRAGMENT_FINISH_GENERIC;
-
-    const bool passthrough = blend->force_blend &&
-        operation == RDP_BLEND_OP_PIXEL_PASSTHROUGH;
-    if (blend->force_blend && !passthrough)
-        return RDP_FRAGMENT_FINISH_GENERIC;
-
-    if (plan->framebuffer == RDP_BLOCK_FRAMEBUFFER_16)
-        return passthrough ? RDP_FRAGMENT_FINISH_PASSTHROUGH16
-                           : RDP_FRAGMENT_FINISH_OPAQUE16;
-    if (plan->framebuffer == RDP_BLOCK_FRAMEBUFFER_32)
-        return RDP_FRAGMENT_FINISH_OPAQUE32;
-    return RDP_FRAGMENT_FINISH_GENERIC;
-}
-
 static void pipeline_compile_block_plan(rdp_primitive_state *primitive,
                                         bool has_texture,
                                         bool has_shade,
@@ -450,7 +337,7 @@ static void pipeline_compile_block_plan(rdp_primitive_state *primitive,
     if (primitive->fill_mode)
         plan->stages |= RDP_BLOCK_STAGE_FILL;
 
-    plan->fragment_finish = compile_fragment_finish(primitive, plan);
+    plan->fragment_finish = fragment_fast_compile(primitive, plan);
 }
 
 void pipeline_compile_triangle(rdp_primitive_state *primitive,

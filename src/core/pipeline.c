@@ -12,47 +12,13 @@
 #include "rdp_memory.h"
 #include "tmem.h"
 #include "fragment.h"
+#include "combiner_fast.h"
+#include "fragment_fast.h"
 #if SOFTRDP_FRAGMENT_PROFILE
 #include "fragment_profile_internal.h"
 #endif
 
 #define SR_ALWAYS_INLINE __attribute__((always_inline)) inline
-
-/* Direct enum dispatch is deliberately retained here. It gives the planner an
- * extensible operation boundary without imposing an indirect call on every
- * packet, and lets LTO see the generic fallback. */
-static SR_ALWAYS_INLINE sr_result finish_fragment_block(
-                                      sr_memory *memory,
-                                      const rdp_primitive_state *primitive,
-                                      rdp_fragment_block *packet)
-{
-#if SOFTRDP_FRAGMENT_FINISHERS
-    switch (primitive->block_plan.fragment_finish) {
-    case RDP_FRAGMENT_FINISH_OPAQUE16:
-        return fragment_finish_opaque16(memory, primitive, packet);
-    case RDP_FRAGMENT_FINISH_PASSTHROUGH16:
-        return fragment_finish_passthrough16(memory, primitive, packet);
-    case RDP_FRAGMENT_FINISH_OPAQUE32:
-        return fragment_finish_opaque32(memory, primitive, packet);
-    case RDP_FRAGMENT_FINISH_PIXEL_OVER_MEMORY16:
-        return fragment_finish_pixel_over_memory16(memory, primitive, packet);
-    case RDP_FRAGMENT_FINISH_FOG_SHADE16:
-        return fragment_finish_fog_shade16(memory, primitive, packet);
-    case RDP_FRAGMENT_FINISH_FOG_SHADE_OVER_MEMORY16:
-        return fragment_finish_fog_shade_over_memory16(
-            memory, primitive, packet);
-    case RDP_FRAGMENT_FINISH_FOG_SHADE_OVER_MEMORY_ALPHA16:
-        return fragment_finish_fog_shade_over_memory_alpha16(
-            memory, primitive, packet);
-    case RDP_FRAGMENT_FINISH_FOG_CONSTANT_OVER_MEMORY16:
-        return fragment_finish_fog_constant_over_memory16(
-            memory, primitive, packet);
-    default:
-        break;
-    }
-#endif
-    return fragment_finish_packet(memory, primitive, packet);
-}
 
 pipeline_outputs pipeline_combine_pixel(const rdp_color_pipeline_state *state, const pipeline_inputs *inputs)
 {
@@ -67,7 +33,6 @@ pipeline_outputs pipeline_combine_pixel(const rdp_color_pipeline_state *state, c
     out.color = rdp_combiner_evaluate(&state->program, state->cycle_type, &local_inputs);
     return out;
 }
-
 static uint8_t shade_component_to_u8(int32_t value)
 {
     int32_t component = value >> 16;
@@ -971,7 +936,7 @@ sr_result pipeline_render_triangle_span(sr_memory *memory,
             if (result != SR_OK) return result;
             result = fragment_write_packet(memory, primitive, &block);
         } else {
-            result = finish_fragment_block(memory, primitive, &block);
+            result = fragment_fast_finish_packet(memory, primitive, &block);
         }
         if (result != SR_OK) return result;
         if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {
@@ -1182,7 +1147,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
             if (result != SR_OK) return result;
             result = fragment_write_packet(memory, primitive, &packet);
         } else {
-            result = finish_fragment_block(memory, primitive, &packet);
+            result = fragment_fast_finish_packet(memory, primitive, &packet);
         }
         if (result != SR_OK) return result;
         if (primitive->block_plan.stages & RDP_BLOCK_STAGE_DEPTH) {

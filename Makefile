@@ -109,8 +109,10 @@ SCALED_SRCS := \
 	src/core/rdp_memory.c \
 	src/core/framebuffer.c \
 	src/core/combiner.c \
+	src/core/combiner_fast.c \
 	src/core/blender.c \
 	src/core/fragment.c \
+	src/core/fragment_fast.c \
 	src/core/fragment_profile.c \
 	src/core/raster.c \
 	src/core/raster_coverage.c \

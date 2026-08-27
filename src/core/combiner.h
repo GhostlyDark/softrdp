@@ -78,13 +78,11 @@ void rdp_combiner_decode(rdp_combiner_program *program, uint32_t w0, uint32_t w1
 void rdp_combiner_make_passthrough(rdp_combiner_program *program,
                                    rdp_combiner_source rgb,
                                    rdp_combiner_source alpha);
-rdp_combiner_operation rdp_combiner_compile_operation(
-                                   const rdp_combiner_program *program,
-                                   bool two_cycle);
 rdp_color rdp_combiner_evaluate(const rdp_combiner_program *program,
                                 rdp_cycle_type cycle_type,
                                 const rdp_combiner_inputs *inputs);
-void rdp_combiner_evaluate_packet(const rdp_color_pipeline_state *state,
+void rdp_combiner_evaluate_packet_generic(
+                                  const rdp_color_pipeline_state *state,
                                   rdp_fragment_block *packet);
 
 #endif
