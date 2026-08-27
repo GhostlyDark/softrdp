@@ -114,6 +114,7 @@ SCALED_SRCS := \
 	src/core/fragment.c \
 	src/core/fragment_fast.c \
 	src/core/fragment_profile.c \
+	src/core/sampler_fast.c \
 	src/core/raster.c \
 	src/core/raster_coverage.c \
 	src/core/tmem.c \

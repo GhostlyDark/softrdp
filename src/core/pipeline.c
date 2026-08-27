@@ -14,6 +14,7 @@
 #include "fragment.h"
 #include "combiner_fast.h"
 #include "fragment_fast.h"
+#include "sampler_fast.h"
 #if SOFTRDP_FRAGMENT_PROFILE
 #include "fragment_profile_internal.h"
 #endif
@@ -233,7 +234,7 @@ static inline void store_unsampled_texels(rdp_fragment_block *block,
 /*
  * True when `sample` would reach the compact bilinear path inside
  * tmem_sample_color_fixed5, i.e. it can be sampled by the batched
- * tmem_sample_compact_bilerp_block with identical results. The width/height/
+ * compiled compact packet sampler with identical results. The width/height/
  * stride and tile_index guards mirror the branch conditions in
  * tmem_sample_color_fixed5 so the batched path never diverges from scalar.
  */
@@ -294,16 +295,22 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
 {
     const rdp_color_pipeline_state *color = &primitive->color;
     const tmem_state *tmem = primitive->tmem;
-    /* Hot path: single-cycle RGBA16 bilinear triangles (no LOD) sample the whole
-     * packet through the batched, invariant-hoisted sampler. */
-    if (sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
+    /* Non-LOD bilinear textures with a packet kernel sample the whole block.
+     * The compact path additionally selects its compiled mask-wrap operation. */
+    const bool rgba16_batched = sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP;
+    const bool compact_batched = sampler_batchable_compact(&primitive->texture);
+    if (rgba16_batched || compact_batched) {
         if (!uses_lod && color->needs_texel0) {
             const uint16_t sample_mask =
                 texel0_sample_mask(primitive, block->active_mask, count);
             rdp_color texels[RDP_PACKET_LANES];
-            const uint16_t ok = tmem_sample_rgba16_bilerp_block(
-                tmem, &primitive->texture, block->sample_s, block->sample_t,
-                sample_mask, count, texels);
+            const uint16_t ok = rgba16_batched
+                ? tmem_sample_rgba16_bilerp_block(
+                    tmem, &primitive->texture, block->sample_s, block->sample_t,
+                    sample_mask, count, texels)
+                : sampler_fast_sample_compact_packet(
+                    tmem, &primitive->texture, block->sample_s, block->sample_t,
+                    sample_mask, count, texels);
             /* Batch the second-cycle texel too when it is a compact format.
              * Only active lanes need it: texel1 is read by its own lane and
              * never by a neighbour, so successor-only lanes can skip it. */
@@ -313,7 +320,7 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
             const bool texel1_batched = sample_texel1 &&
                 sampler_batchable_compact(&primitive->texture_cycle1);
             if (texel1_batched)
-                ok1_mask = tmem_sample_compact_bilerp_block(
+                ok1_mask = sampler_fast_sample_compact_packet(
                     tmem, &primitive->texture_cycle1, block->sample_s,
                     block->sample_t, block->active_mask, count, texels1);
             for (uint32_t lane = 0; lane < count; lane++) {
@@ -1030,9 +1037,12 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
 
         if (needs_texture) {
             bool sampled = false;
-            /* Hot path: single-cycle RGBA16 bilinear rectangles sample the whole
-             * packet through the batched, invariant-hoisted sampler. */
-            if (sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP) {
+            /* Use the compiled packet sampler for RGBA16 and compact bilerp. */
+            const bool rgba16_batched =
+                sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP;
+            const bool compact_batched =
+                sampler_batchable_compact(&primitive->texture);
+            if (rgba16_batched || compact_batched) {
                 if (color->needs_texel0) {
                     int32_t s_arr[RDP_PACKET_LANES];
                     int32_t t_arr[RDP_PACKET_LANES];
@@ -1047,9 +1057,13 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     const uint16_t sample_mask =
                         texel0_sample_mask(primitive, live_mask, count);
                     rdp_color texels[RDP_PACKET_LANES];
-                    const uint16_t ok = tmem_sample_rgba16_bilerp_block(
-                        primitive->tmem, &primitive->texture, s_arr, t_arr,
-                        sample_mask, count, texels);
+                    const uint16_t ok = rgba16_batched
+                        ? tmem_sample_rgba16_bilerp_block(
+                            primitive->tmem, &primitive->texture, s_arr, t_arr,
+                            sample_mask, count, texels)
+                        : sampler_fast_sample_compact_packet(
+                            primitive->tmem, &primitive->texture, s_arr, t_arr,
+                            sample_mask, count, texels);
                     /* Batch the second-cycle texel too when it is compact.
                      * Only live lanes need it -- texel1 is never read by a
                      * neighbour. */
@@ -1060,7 +1074,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     const bool texel1_batched = sample_texel1 &&
                         sampler_batchable_compact(&primitive->texture_cycle1);
                     if (texel1_batched)
-                        ok1_mask = tmem_sample_compact_bilerp_block(
+                        ok1_mask = sampler_fast_sample_compact_packet(
                             primitive->tmem, &primitive->texture_cycle1, s_arr,
                             t_arr, live_mask, count, texels1);
                     for (uint32_t lane = 0; lane < count; lane++) {

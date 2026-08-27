@@ -271,6 +271,20 @@ typedef enum rdp_sampler_class {
     RDP_SAMPLER_IA8_BILERP
 } rdp_sampler_class;
 
+/* Texture-state operation selected once when the primitive is compiled. */
+typedef enum rdp_sampler_operation {
+    RDP_SAMPLER_OP_GENERIC = 0,
+    RDP_SAMPLER_OP_RGBA16_POINT,
+    RDP_SAMPLER_OP_RGBA16_BILERP,
+    RDP_SAMPLER_OP_I4_BILERP,
+    RDP_SAMPLER_OP_CI8_TLUT_BILERP,
+    RDP_SAMPLER_OP_I8_BILERP,
+    RDP_SAMPLER_OP_IA8_BILERP,
+    RDP_SAMPLER_OP_I4_BILERP_MASK_WRAP,
+    RDP_SAMPLER_OP_I8_BILERP_MASK_WRAP,
+    RDP_SAMPLER_OP_IA8_BILERP_MASK_WRAP
+} rdp_sampler_operation;
+
 typedef struct rdp_texture_sample_state {
     rdp_tile tile;
     rdp_tile_bounds bounds;
@@ -279,6 +293,10 @@ typedef struct rdp_texture_sample_state {
     uint16_t stride;
     uint8_t tile_index;
     rdp_sampler_class sampler_class;
+    rdp_sampler_operation sampler_operation;
+    /* Precomputed power-of-two coordinate masks for MASK_WRAP operations. */
+    uint16_t wrap_mask_s;
+    uint16_t wrap_mask_t;
     bool perspective;
     bool tlut_enable;
     bool tlut_ia;

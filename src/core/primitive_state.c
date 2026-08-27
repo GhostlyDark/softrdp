@@ -1,6 +1,7 @@
 #include "pipeline.h"
 #include "combiner_fast.h"
 #include "fragment_fast.h"
+#include "sampler_fast.h"
 
 #include "tmem.h"
 
@@ -171,6 +172,8 @@ static void pipeline_compile_texture(rdp_texture_sample_state *texture,
                texture->tile.format == RDP_FORMAT_IA && texture->tile.size == RDP_SIZE_8BPP) {
         texture->sampler_class = RDP_SAMPLER_IA8_BILERP;
     }
+
+    sampler_fast_compile(texture);
 }
 
 static void pipeline_compile_common(rdp_primitive_state *primitive,

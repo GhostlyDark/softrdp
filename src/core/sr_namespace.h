@@ -79,6 +79,8 @@
 #define rdp_combiner_evaluate_packet SR_NS(rdp_combiner_evaluate_packet)
 #define rdp_combiner_evaluate_packet_generic SR_NS(rdp_combiner_evaluate_packet_generic)
 #define rdp_combiner_make_passthrough SR_NS(rdp_combiner_make_passthrough)
+#define sampler_fast_compile SR_NS(sampler_fast_compile)
+#define sampler_fast_sample_compact_packet SR_NS(sampler_fast_sample_compact_packet)
 #define rdp_command_is_draw SR_NS(rdp_command_is_draw)
 #define rdp_command_name SR_NS(rdp_command_name)
 #define rdp_command_word_count SR_NS(rdp_command_word_count)
