@@ -65,8 +65,20 @@ CFLAGS += -DSOFTRDP_FRAGMENT_FINISHERS=$(SOFTRDP_FRAGMENT_FINISHERS)
 SOFTRDP_FRAGMENT_PROFILE ?= 0
 CFLAGS += -DSOFTRDP_FRAGMENT_PROFILE=$(SOFTRDP_FRAGMENT_PROFILE)
 
-CFLAGS += -mavx2 -std=c17 -Wall -Wextra -Wpedantic -MMD -MP -Isrc \
+CFLAGS += -std=c17 -Wall -Wextra -Wpedantic -MMD -MP -Isrc \
 	-DSOFTRDP_ENABLE_LOG=$(SOFTRDP_LOG)
+
+# Enable AVX2 for x86 compiler targets without imposing an x86-only flag on
+# native ARM and other hosts. Detect the compiler target, not the machine
+# running make: PJ64_CC is normally an i686 cross compiler even on an ARM host.
+X86_CFLAGS ?= -mavx2
+X86_TARGET_PATTERNS := i386% i486% i586% i686% x86_64% amd64%
+CC_MACHINE := $(shell $(CC) -dumpmachine)
+PJ64_CC_MACHINE := $(shell $(PJ64_CC) -dumpmachine)
+HOST_ARCH_CFLAGS := $(if $(filter $(X86_TARGET_PATTERNS),$(CC_MACHINE)),$(X86_CFLAGS))
+PJ64_ARCH_CFLAGS := $(if $(filter $(X86_TARGET_PATTERNS),$(PJ64_CC_MACHINE)),$(X86_CFLAGS))
+HOST_CFLAGS = $(CFLAGS) $(HOST_ARCH_CFLAGS)
+PJ64_CFLAGS = $(CFLAGS) $(PJ64_ARCH_CFLAGS)
 
 # One core copy per scale: the scale as a literal, and every exported symbol
 # renamed so both copies can be linked into one binary (see sr_namespace.h).
@@ -182,29 +194,29 @@ $(sort $(BUILD_DIR) $(BUILD32_DIR) $(OBJ_DIR)):
 # Make prefers the shortest stem, so core_s1_sr.o takes the s1 rule below
 # rather than core_%.o with the stem "s1_sr".
 $(OBJ_DIR)/core_s1_%.o: src/core/%.c | $(OBJ_DIR)
-	$(CC) $(CFLAGS) $(SCALE1_FLAGS) -c $< -o $@
+	$(CC) $(HOST_CFLAGS) $(SCALE1_FLAGS) -c $< -o $@
 $(OBJ_DIR)/core_s2_%.o: src/core/%.c | $(OBJ_DIR)
-	$(CC) $(CFLAGS) $(SCALE2_FLAGS) -c $< -o $@
+	$(CC) $(HOST_CFLAGS) $(SCALE2_FLAGS) -c $< -o $@
 $(OBJ_DIR)/core_%.o: src/core/%.c | $(OBJ_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(HOST_CFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/m64p_%.o: src/plugin/mupen64plus/%.c | $(OBJ_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(HOST_CFLAGS) -c $< -o $@
 $(OBJ_DIR)/present_%.o: src/present/%.c | $(OBJ_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(HOST_CFLAGS) -c $< -o $@
 
 # ---- Compile: 32-bit (MinGW cross) -----------------------------------------
 $(BUILD32_DIR)/core_s1_%.o: src/core/%.c | $(BUILD32_DIR)
-	$(PJ64_CC) $(CFLAGS) $(SCALE1_FLAGS) -c $< -o $@
+	$(PJ64_CC) $(PJ64_CFLAGS) $(SCALE1_FLAGS) -c $< -o $@
 $(BUILD32_DIR)/core_s2_%.o: src/core/%.c | $(BUILD32_DIR)
-	$(PJ64_CC) $(CFLAGS) $(SCALE2_FLAGS) -c $< -o $@
+	$(PJ64_CC) $(PJ64_CFLAGS) $(SCALE2_FLAGS) -c $< -o $@
 $(BUILD32_DIR)/core_%.o: src/core/%.c | $(BUILD32_DIR)
-	$(PJ64_CC) $(CFLAGS) -c $< -o $@
+	$(PJ64_CC) $(PJ64_CFLAGS) -c $< -o $@
 
 $(BUILD32_DIR)/pj64_%.o: src/plugin/pj64/%.c | $(BUILD32_DIR)
-	$(PJ64_CC) $(CFLAGS) -c $< -o $@
+	$(PJ64_CC) $(PJ64_CFLAGS) -c $< -o $@
 $(BUILD32_DIR)/present_%.o: src/present/%.c | $(BUILD32_DIR)
-	$(PJ64_CC) $(CFLAGS) -c $< -o $@
+	$(PJ64_CC) $(PJ64_CFLAGS) -c $< -o $@
 
 # ---- Link ------------------------------------------------------------------
 $(M64P_DLL): $(CORE_OBJS) $(PRESENT_OBJS) $(M64P_OBJS)

@@ -27,8 +27,9 @@ threading matter more.
 ## Requirements
 
 * Windows or Linux
-* OpenGL 3.3
-* CPU with AVX2 support
+* OpenGL 3.3 is used for presentation
+* A little-endian CPU architecture
+* AVX2 on x86 and x86-64; non-x86 builds do not require AVX2
 
 ## Building
 
@@ -132,8 +133,8 @@ operations to SIMD while preserving the exact fixed-point behavior of the RDP.
 
 Its most successful application is the color combiner, where the uniform
 combiner configuration allows programmable inputs to be selected for an entire
-vector. AVX2 evaluates the complete 9-bit equation for eight pixels at once,
-including both cycles, sign extension, rounding, and clamping.
+vector. On x86, AVX2 evaluates the complete 9-bit equation for eight pixels at
+once, including both cycles, sign extension, rounding, and clamping.
 
 The compiler also vectorizes several branch-free interpolation, perspective
 division, coordinate generation, and texture arithmetic loops.
