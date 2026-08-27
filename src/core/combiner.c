@@ -7,8 +7,8 @@
 
 #include "combiner.h"
 #include "sr_scale.h"
+#include "combiner_block.h"
 #include <string.h>
-#include <immintrin.h>
 
 static rdp_combiner_source decode_rgb_a(uint32_t code)
 {
@@ -257,153 +257,110 @@ rdp_color rdp_combiner_evaluate(const rdp_combiner_program *program,
     return (rdp_color){ clamp_9(combined.r), clamp_9(combined.g), clamp_9(combined.b), clamp_9(combined.a) };
 }
 
-static inline __m256i load_extend_8(const uint16_t *ptr)
+static inline combiner_block block_extend_multiplier_9(combiner_block value)
 {
-    __m128i val128 = _mm_loadu_si128((const __m128i *)ptr);
-    return _mm256_cvtepu16_epi32(val128);
+    const combiner_block v = combiner_block_and(value, combiner_block_splat(0x1ff));
+    return combiner_block_sub(combiner_block_xor(v, combiner_block_splat(0x100)), combiner_block_splat(0x100));
 }
 
-static inline void store_pack_8(uint16_t *dst, __m256i val)
+static inline combiner_block block_extend_9(combiner_block value)
 {
-    __m256i packed = _mm256_packus_epi32(val, val);
-    __m128i lo = _mm256_castsi256_si128(packed);
-    __m128i hi = _mm256_extracti128_si256(packed, 1);
-    __m128i final_val = _mm_unpacklo_epi64(lo, hi);
-    _mm_storeu_si128((__m128i *)dst, final_val);
+    const combiner_block v = combiner_block_and(value, combiner_block_splat(0x1ff));
+    const combiner_block test = combiner_block_and(v, combiner_block_splat(0x180));
+    const combiner_block negative =
+        combiner_block_equal(test, combiner_block_splat(0x180));
+    const combiner_block extended = combiner_block_or(v, combiner_block_splat((int32_t)0xfffffe00u));
+    return combiner_block_select(negative, extended, v);
 }
 
-/* Scalar extend_multiplier_9, vectorised. */
-static inline __m256i simde_extend_multiplier_9(__m256i value)
+static inline combiner_block block_clamp_9(combiner_block value)
 {
-    __m256i v = _mm256_and_si256(value, _mm256_set1_epi32(0x1ff));
-    return _mm256_sub_epi32(_mm256_xor_si256(v, _mm256_set1_epi32(0x100)),
-                            _mm256_set1_epi32(0x100));
+    const combiner_block v = combiner_block_and(value, combiner_block_splat(0x1ff));
+    const combiner_block selector =
+        combiner_block_and(combiner_block_shift_right_logical(v, 7u), combiner_block_splat(3));
+    const combiner_block is_2 = combiner_block_equal(selector, combiner_block_splat(2));
+    const combiner_block is_3 = combiner_block_equal(selector, combiner_block_splat(3));
+    const combiner_block low = combiner_block_and(v, combiner_block_splat(0xff));
+    const combiner_block saturated =
+        combiner_block_select(is_2, combiner_block_splat(0xff), low);
+    return combiner_block_select(is_3, combiner_block_splat(0), saturated);
 }
 
-static inline __m256i simde_extend_9(__m256i value)
-{
-    __m256i v = _mm256_and_si256(value, _mm256_set1_epi32(0x1ff));
-    __m256i test = _mm256_and_si256(v, _mm256_set1_epi32(0x180));
-    __m256i cond = _mm256_cmpeq_epi32(test, _mm256_set1_epi32(0x180));
-    __m256i sign_extended = _mm256_or_si256(v, _mm256_set1_epi32(0xfffffe00));
-    return _mm256_blendv_epi8(v, sign_extended, cond);
-}
-
-static inline __m256i simd_load_source(uint32_t source,
-                                       const rdp_fragment_block *packet,
-                                       const __m256i combined_in[4],
-                                       const rdp_color_pipeline_state *state,
-                                       uint32_t component,
-                                       uint32_t offset,
-                                       bool second_cycle)
+static inline combiner_block block_load_source(
+                                     rdp_combiner_source source,
+                                     const rdp_fragment_block *packet,
+                                     const combiner_block combined[4],
+                                     const rdp_color_pipeline_state *state,
+                                     uint32_t component, uint32_t offset,
+                                     bool second_cycle)
 {
     switch (source) {
-    case RDP_COMBINER_COMBINED_RGB: return combined_in[component];
-    case RDP_COMBINER_COMBINED_ALPHA: return combined_in[3];
-    case RDP_COMBINER_TEXEL0_RGB: return load_extend_8(second_cycle
-        ? &packet->texel1[component][offset] : &packet->texel0[component][offset]);
-    case RDP_COMBINER_TEXEL0_ALPHA: return load_extend_8(second_cycle
-        ? &packet->texel1[3][offset] : &packet->texel0[3][offset]);
-    /* In cycle 1 this is the next pixel's tile-0 sample, which is the adjacent
-     * lane: same load, one element over. state->next_texel is 0 whenever cycle
-     * 1 does not reference TEXEL1, so unaffected primitives are unchanged. */
-    case RDP_COMBINER_TEXEL1_RGB: return load_extend_8(second_cycle
-        ? &packet->texel0[component][offset + state->next_texel]
-        : &packet->texel1[component][offset]);
-    case RDP_COMBINER_TEXEL1_ALPHA: return load_extend_8(second_cycle
-        ? &packet->texel0[3][offset + state->next_texel]
-        : &packet->texel1[3][offset]);
-    case RDP_COMBINER_SHADE_RGB: return load_extend_8(&packet->shade[component][offset]);
-    case RDP_COMBINER_SHADE_ALPHA: return load_extend_8(&packet->shade[3][offset]);
-    case RDP_COMBINER_PRIMITIVE_RGB: {
-        uint32_t val = component == 0 ? state->primitive_color.r :
-                       component == 1 ? state->primitive_color.g : state->primitive_color.b;
-        return _mm256_set1_epi32(val);
-    }
-    case RDP_COMBINER_PRIMITIVE_ALPHA: return _mm256_set1_epi32(state->primitive_color.a);
-    case RDP_COMBINER_ENVIRONMENT_RGB: {
-        uint32_t val = component == 0 ? state->environment_color.r :
-                       component == 1 ? state->environment_color.g : state->environment_color.b;
-        return _mm256_set1_epi32(val);
-    }
-    case RDP_COMBINER_ENVIRONMENT_ALPHA: return _mm256_set1_epi32(state->environment_color.a);
-    case RDP_COMBINER_KEY_CENTER: {
-        const uint32_t val = component == 0 ? state->key_center.r :
-                             component == 1 ? state->key_center.g : state->key_center.b;
-        return _mm256_set1_epi32(val);
-    }
-    case RDP_COMBINER_KEY_SCALE: {
-        const uint32_t val = component == 0 ? state->key_scale.r :
-                             component == 1 ? state->key_scale.g : state->key_scale.b;
-        return _mm256_set1_epi32(val);
-    }
-    case RDP_COMBINER_LOD_FRACTION: return load_extend_8(&packet->lod_fraction[offset]);
-    case RDP_COMBINER_PRIMITIVE_LOD_FRACTION: return _mm256_set1_epi32(state->primitive_lod_fraction);
-    case RDP_COMBINER_K4: return _mm256_set1_epi32(state->convert_k4);
-    case RDP_COMBINER_K5: return _mm256_set1_epi32(state->convert_k5);
+    case RDP_COMBINER_COMBINED_RGB: return combined[component];
+    case RDP_COMBINER_COMBINED_ALPHA: return combined[3];
+    case RDP_COMBINER_TEXEL0_RGB: return combiner_block_load_u16(second_cycle ? &packet->texel1[component][offset] : &packet->texel0[component][offset]);
+    case RDP_COMBINER_TEXEL0_ALPHA: return combiner_block_load_u16(second_cycle ? &packet->texel1[3][offset] : &packet->texel0[3][offset]);
+    case RDP_COMBINER_TEXEL1_RGB: return combiner_block_load_u16(second_cycle ? &packet->texel0[component][offset + state->next_texel] : &packet->texel1[component][offset]);
+    case RDP_COMBINER_TEXEL1_ALPHA: return combiner_block_load_u16(second_cycle ? &packet->texel0[3][offset + state->next_texel] : &packet->texel1[3][offset]);
+    case RDP_COMBINER_SHADE_RGB: return combiner_block_load_u16(&packet->shade[component][offset]);
+    case RDP_COMBINER_SHADE_ALPHA: return combiner_block_load_u16(&packet->shade[3][offset]);
+    case RDP_COMBINER_PRIMITIVE_RGB: return combiner_block_splat(component == 0u ? state->primitive_color.r : component == 1u ? state->primitive_color.g : state->primitive_color.b);
+    case RDP_COMBINER_PRIMITIVE_ALPHA: return combiner_block_splat(state->primitive_color.a);
+    case RDP_COMBINER_ENVIRONMENT_RGB: return combiner_block_splat(component == 0u ? state->environment_color.r : component == 1u ? state->environment_color.g : state->environment_color.b);
+    case RDP_COMBINER_ENVIRONMENT_ALPHA: return combiner_block_splat(state->environment_color.a);
+    case RDP_COMBINER_KEY_CENTER: return combiner_block_splat(component == 0u ? state->key_center.r : component == 1u ? state->key_center.g : state->key_center.b);
+    case RDP_COMBINER_KEY_SCALE: return combiner_block_splat(component == 0u ? state->key_scale.r : component == 1u ? state->key_scale.g : state->key_scale.b);
+    case RDP_COMBINER_LOD_FRACTION: return combiner_block_load_u16(&packet->lod_fraction[offset]);
+    case RDP_COMBINER_PRIMITIVE_LOD_FRACTION: return combiner_block_splat(state->primitive_lod_fraction);
+    case RDP_COMBINER_K4: return combiner_block_splat(state->convert_k4);
+    case RDP_COMBINER_K5: return combiner_block_splat(state->convert_k5);
     case RDP_COMBINER_NOISE: {
-        /* The hash itself was computed once for the packet; this loads it and
-         * takes the three bits the combiner uses. Doing it here rather than in
-         * the fill keeps one representation in the packet for every consumer. */
-        const __m256i raw = load_extend_8(&packet->noise[offset]);
-        return _mm256_or_si256(
-            _mm256_slli_epi32(_mm256_and_si256(raw, _mm256_set1_epi32(7)), 6),
-            _mm256_set1_epi32(0x20));
+        combiner_block result;
+        for (uint32_t lane = 0u; lane < COMBINER_BLOCK_LANES; lane++)
+            result.lane[lane] =
+                ((packet->noise[offset + lane] & 7u) << 6) | 0x20u;
+        return result;
     }
-    case RDP_COMBINER_ONE: return _mm256_set1_epi32(0x100);
-    default: return _mm256_setzero_si256();
+    case RDP_COMBINER_ONE: return combiner_block_splat(0x100);
+    default: return combiner_block_splat(0);
     }
 }
 
-static inline __m256i simd_clamp_9(__m256i value)
+static inline void block_evaluate_cycle(const rdp_combiner_cycle *cycle,
+                                        const rdp_color_pipeline_state *state,
+                                        const rdp_fragment_block *packet,
+                                        combiner_block combined[4],
+                                        uint32_t offset, bool second_cycle)
 {
-    __m256i v = _mm256_and_si256(value, _mm256_set1_epi32(0x1ff));
-    __m256i sel = _mm256_and_si256(_mm256_srli_epi32(v, 7), _mm256_set1_epi32(3));
-    
-    __m256i is_2 = _mm256_cmpeq_epi32(sel, _mm256_set1_epi32(2));
-    __m256i is_3 = _mm256_cmpeq_epi32(sel, _mm256_set1_epi32(3));
-    
-    __m256i def = _mm256_and_si256(v, _mm256_set1_epi32(0xff));
-    __m256i res = _mm256_blendv_epi8(def, _mm256_set1_epi32(0xff), is_2);
-    return _mm256_blendv_epi8(res, _mm256_setzero_si256(), is_3);
-}
+    const combiner_block previous[4] = {
+        combined[0], combined[1], combined[2], combined[3]
+    };
 
-static inline void simd_cycle(const rdp_combiner_cycle *cycle,
-                             const rdp_color_pipeline_state *state,
-                             const rdp_fragment_block *packet,
-                             __m256i combined[4],
-                             uint32_t offset,
-                             bool second_cycle)
-{
-    __m256i combined_in[4];
-    combined_in[0] = combined[0];
-    combined_in[1] = combined[1];
-    combined_in[2] = combined[2];
-    combined_in[3] = combined[3];
-
-    for (uint32_t component = 0; component < 4u; component++) {
+    for (uint32_t component = 0u; component < 4u; component++) {
         const bool alpha = component == 3u;
-        __m256i a = simd_load_source(alpha ? cycle->alpha_a : cycle->rgb_a, packet, combined_in, state, component, offset, second_cycle);
-        __m256i b = simd_load_source(alpha ? cycle->alpha_b : cycle->rgb_b, packet, combined_in, state, component, offset, second_cycle);
-        __m256i c = simd_load_source(alpha ? cycle->alpha_c : cycle->rgb_c, packet, combined_in, state, component, offset, second_cycle);
-        __m256i d = simd_load_source(alpha ? cycle->alpha_d : cycle->rgb_d, packet, combined_in, state, component, offset, second_cycle);
+        combiner_block a = block_load_source(
+            (rdp_combiner_source)(alpha ? cycle->alpha_a : cycle->rgb_a),
+            packet, previous, state, component, offset, second_cycle);
+        combiner_block b = block_load_source(
+            (rdp_combiner_source)(alpha ? cycle->alpha_b : cycle->rgb_b),
+            packet, previous, state, component, offset, second_cycle);
+        combiner_block c = block_load_source(
+            (rdp_combiner_source)(alpha ? cycle->alpha_c : cycle->rgb_c),
+            packet, previous, state, component, offset, second_cycle);
+        combiner_block d = block_load_source(
+            (rdp_combiner_source)(alpha ? cycle->alpha_d : cycle->rgb_d),
+            packet, previous, state, component, offset, second_cycle);
 
-        a = simde_extend_9(a);
-        b = simde_extend_9(b);
-        c = simde_extend_multiplier_9(c);
-        d = simde_extend_9(d);
-
-        __m256i diff = _mm256_sub_epi32(a, b);
-        __m256i prod = _mm256_mullo_epi32(diff, c);
-        __m256i d_scaled = _mm256_slli_epi32(d, 8);
-        __m256i sum = _mm256_add_epi32(prod, d_scaled);
-        sum = _mm256_add_epi32(sum, _mm256_set1_epi32(0x80));
-
-        __m256i shifted = _mm256_srai_epi32(sum, 8);
-        combined[component] = _mm256_and_si256(shifted, _mm256_set1_epi32(0x1ff));
+        a = block_extend_9(a);
+        b = block_extend_9(b);
+        c = block_extend_multiplier_9(c);
+        d = block_extend_9(d);
+        combiner_block sum = combiner_block_add(
+            combiner_block_add(combiner_block_mul(combiner_block_sub(a, b), c), combiner_block_shift_left(d, 8u)),
+            combiner_block_splat(0x80));
+        combined[component] =
+            combiner_block_and(combiner_block_shift_right(sum, 8u), combiner_block_splat(0x1ff));
     }
 }
-
 void rdp_combiner_evaluate_packet_generic(const rdp_color_pipeline_state *state,
                                   rdp_fragment_block *packet)
 {
@@ -446,37 +403,29 @@ void rdp_combiner_evaluate_packet_generic(const rdp_color_pipeline_state *state,
         }
     }
 
-    uint16_t combined[4][RDP_PACKET_LANES] = {{0}};
-    
     for (uint32_t chunk = 0; chunk < chunks; chunk++) {
-        uint32_t offset = chunk << 3;
-        
-        __m256i simd_combined[4];
-        simd_combined[0] = _mm256_setzero_si256();
-        simd_combined[1] = _mm256_setzero_si256();
-        simd_combined[2] = _mm256_setzero_si256();
-        simd_combined[3] = _mm256_setzero_si256();
+        const uint32_t offset = chunk << 3;
+        combiner_block combined[4] = {{0}};
         
         if (state->two_cycle) {
-            simd_cycle(&state->program.cycle[0], state, packet, simd_combined, offset, false);
-            for (uint32_t component = 0; component < 4u; component++) {
-                store_pack_8(&combined[component][offset], simd_combined[component]);
-            }
+            block_evaluate_cycle(&state->program.cycle[0], state, packet,
+                                 combined, offset, false);
             /* Alpha compare consumes the first cycle's alpha. Cycle 1 overwrites
              * the running value, so it has to be clamped and kept here. */
-            store_pack_8(&packet->compare_alpha[offset], simd_clamp_9(simd_combined[3]));
+            const combiner_block compare_alpha = block_clamp_9(combined[3]);
+            for (uint32_t lane = 0u; lane < COMBINER_BLOCK_LANES; lane++)
+                packet->compare_alpha[offset + lane] =
+                    (uint16_t)compare_alpha.lane[lane];
         }
-        
+
+        block_evaluate_cycle(&state->program.cycle[1], state, packet,
+                             combined, offset, state->two_cycle);
+
         for (uint32_t component = 0; component < 4u; component++) {
-            simd_combined[component] = load_extend_8(&combined[component][offset]);
-        }
-        
-        simd_cycle(&state->program.cycle[1], state, packet, simd_combined, offset,
-                   state->two_cycle);
-        
-        for (uint32_t component = 0; component < 4u; component++) {
-            __m256i clamped = simd_clamp_9(simd_combined[component]);
-            store_pack_8(&packet->color[component][offset], clamped);
+            const combiner_block output = block_clamp_9(combined[component]);
+            for (uint32_t lane = 0u; lane < COMBINER_BLOCK_LANES; lane++)
+                packet->color[component][offset + lane] =
+                    (uint16_t)output.lane[lane];
         }
     }
 

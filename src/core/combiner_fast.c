@@ -1,7 +1,6 @@
 #include "combiner_fast.h"
 #include "sr_scale.h"
 #include <string.h>
-#include <immintrin.h>
 
 static bool cycle_is_texel0_shade_rgb_shade_alpha(
                                           const rdp_combiner_cycle *cycle)
@@ -58,19 +57,11 @@ rdp_combiner_operation rdp_combiner_compile_operation(
     return RDP_COMBINER_OP_GENERIC;
 }
 
-typedef struct combiner_value { int32_t r, g, b, a; } combiner_value;
-
-static inline void copy_packet_row(uint16_t *dst, const uint16_t *src,
+static inline void copy_packet_row(uint16_t *restrict dst,
+                                   const uint16_t *restrict src,
                                    uint32_t count)
 {
-    const uint32_t chunks = count >> 3;
-    for (uint32_t chunk = 0u; chunk < chunks; chunk++) {
-        const uint32_t offset = chunk << 3;
-        const __m128i value =
-            _mm_loadu_si128((const __m128i *)&src[offset]);
-        _mm_storeu_si128((__m128i *)&dst[offset], value);
-    }
-    for (uint32_t lane = chunks << 3; lane < count; lane++)
+    for (uint32_t lane = 0u; lane < count; lane++)
         dst[lane] = src[lane];
 }
 
@@ -79,22 +70,8 @@ static void evaluate_texel0_shade_rgb_shade_alpha(
                                   rdp_fragment_block *packet)
 {
     const uint32_t count = packet->count;
-    const uint32_t chunks = count >> 3;
-    const __m128i rounding = _mm_set1_epi16(0x80);
     for (uint32_t component = 0u; component < 3u; component++) {
-        for (uint32_t chunk = 0u; chunk < chunks; chunk++) {
-            const uint32_t offset = chunk << 3;
-            const __m128i texel = _mm_loadu_si128(
-                (const __m128i *)&packet->texel0[component][offset]);
-            const __m128i shade = _mm_loadu_si128(
-                (const __m128i *)&packet->shade[component][offset]);
-            const __m128i product = _mm_mullo_epi16(texel, shade);
-            const __m128i result = _mm_srli_epi16(
-                _mm_add_epi16(product, rounding), 8);
-            _mm_storeu_si128(
-                (__m128i *)&packet->color[component][offset], result);
-        }
-        for (uint32_t lane = chunks << 3; lane < count; lane++)
+        for (uint32_t lane = 0u; lane < count; lane++)
             packet->color[component][lane] = (uint16_t)(
                 ((uint32_t)packet->texel0[component][lane] *
                  packet->shade[component][lane] + 0x80u) >> 8);
