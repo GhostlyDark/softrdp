@@ -990,7 +990,7 @@ static inline uint16_t tmem_sample_rgba16_bilerp_block(
             do {                                                                   \
                 const uint32_t logical = tmem_base + (lt) * stride + (ls) * 2u;    \
                 const uint32_t byte = tmem_physical_word_byte(                     \
-                    logical ^ (((lt) & 1u) ? 4u : 0u));                            \
+                    (logical ^ (((lt) & 1u) ? 4u : 0u)) & 0xfffu);                 \
                 if (byte + 1u >= SR_TMEM_SIZE) goto lane_fallback;                 \
                 const uint16_t texel = tmem_read_native16(tmem, byte);             \
                 (dst) = tmem_rgba16_decode_table[texel];                          \
@@ -1033,7 +1033,7 @@ static inline uint16_t tmem_sample_rgba16_bilerp_block(
         {
             const uint32_t logical = tmem_base + t0 * stride + s0 * 2u;
             const uint32_t byte = tmem_physical_word_byte(
-                logical ^ ((t0 & 1u) ? 4u : 0u));
+                (logical ^ ((t0 & 1u) ? 4u : 0u)) & 0xfffu);
             if (byte + 1u >= SR_TMEM_SIZE) continue;
             const uint16_t texel = tmem_read_native16(tmem, byte);
             out[lane] = tmem_rgba16_decode_table[texel];
