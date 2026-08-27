@@ -13,7 +13,13 @@
 typedef struct fragment_profile_slot {
     uint64_t combiner_generic_lanes;
     uint64_t combiner_texel0_shade_lanes;
+    uint64_t combiner_texel0_shade_rgba_lanes;
     uint64_t combiner_texel0_passthrough_lanes;
+    uint64_t combiner_texel01_lod_rgb_shade_lanes;
+    uint64_t combiner_texel0_primitive_white_texel1_alpha_lanes;
+    uint64_t combiner_texel0_shade_rgb_zero_alpha_lanes;
+    uint64_t combiner_texel01_env_half_shade_lanes;
+    uint64_t combiner_texel01_primitive_alpha_255_lanes;
     uint64_t generic_pixels;
     uint64_t opaque16_pixels;
     uint64_t passthrough16_pixels;
@@ -59,8 +65,27 @@ void fragment_profile_record(const rdp_primitive_state *primitive,
     case RDP_COMBINER_OP_TEXEL0_SHADE_RGB_SHADE_ALPHA:
         slot->combiner_texel0_shade_lanes += packet->count;
         break;
+    case RDP_COMBINER_OP_TEXEL0_SHADE_RGBA:
+        slot->combiner_texel0_shade_rgba_lanes += packet->count;
+        break;
     case RDP_COMBINER_OP_TEXEL0_PASSTHROUGH:
         slot->combiner_texel0_passthrough_lanes += packet->count;
+        break;
+    case RDP_COMBINER_OP_TEXEL01_LOD_RGB_SHADE:
+        slot->combiner_texel01_lod_rgb_shade_lanes += packet->count;
+        break;
+    case RDP_COMBINER_OP_TEXEL0_PRIMITIVE_WHITE_TEXEL1_ALPHA:
+        slot->combiner_texel0_primitive_white_texel1_alpha_lanes +=
+            packet->count;
+        break;
+    case RDP_COMBINER_OP_TEXEL0_SHADE_RGB_ZERO_ALPHA:
+        slot->combiner_texel0_shade_rgb_zero_alpha_lanes += packet->count;
+        break;
+    case RDP_COMBINER_OP_TEXEL01_ENV_HALF_SHADE_RGB:
+        slot->combiner_texel01_env_half_shade_lanes += packet->count;
+        break;
+    case RDP_COMBINER_OP_TEXEL01_PRIMITIVE_ALPHA_255:
+        slot->combiner_texel01_primitive_alpha_255_lanes += packet->count;
         break;
     default:
         slot->combiner_generic_lanes += packet->count;
@@ -168,8 +193,20 @@ sr_fragment_profile fragment_profile_snapshot(void)
         total.combiner_generic_lanes += slot->combiner_generic_lanes;
         total.combiner_texel0_shade_lanes +=
             slot->combiner_texel0_shade_lanes;
+        total.combiner_texel0_shade_rgba_lanes +=
+            slot->combiner_texel0_shade_rgba_lanes;
         total.combiner_texel0_passthrough_lanes +=
             slot->combiner_texel0_passthrough_lanes;
+        total.combiner_texel01_lod_rgb_shade_lanes +=
+            slot->combiner_texel01_lod_rgb_shade_lanes;
+        total.combiner_texel0_primitive_white_texel1_alpha_lanes +=
+            slot->combiner_texel0_primitive_white_texel1_alpha_lanes;
+        total.combiner_texel0_shade_rgb_zero_alpha_lanes +=
+            slot->combiner_texel0_shade_rgb_zero_alpha_lanes;
+        total.combiner_texel01_env_half_shade_lanes +=
+            slot->combiner_texel01_env_half_shade_lanes;
+        total.combiner_texel01_primitive_alpha_255_lanes +=
+            slot->combiner_texel01_primitive_alpha_255_lanes;
         total.generic_pixels += slot->generic_pixels;
         total.opaque16_pixels += slot->opaque16_pixels;
         total.passthrough16_pixels += slot->passthrough16_pixels;
@@ -215,7 +252,13 @@ sr_fragment_profile fragment_profile_snapshot(void)
         total.fog_shade_over_memory_alpha16_pixels +
         total.fog_constant_over_memory16_pixels;
     total.combiner_specialized_lanes = total.combiner_texel0_shade_lanes +
-        total.combiner_texel0_passthrough_lanes;
+        total.combiner_texel0_shade_rgba_lanes +
+        total.combiner_texel0_passthrough_lanes +
+        total.combiner_texel01_lod_rgb_shade_lanes +
+        total.combiner_texel0_primitive_white_texel1_alpha_lanes +
+        total.combiner_texel0_shade_rgb_zero_alpha_lanes +
+        total.combiner_texel01_env_half_shade_lanes +
+        total.combiner_texel01_primitive_alpha_255_lanes;
     total.combiner_total_lanes = total.combiner_generic_lanes +
         total.combiner_specialized_lanes;
     for (uint32_t rank = 0u; rank < 4u; rank++) {

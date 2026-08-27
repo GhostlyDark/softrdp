@@ -555,9 +555,14 @@ rdp_fragment_finish_kind fragment_fast_compile(
 
     /* This operation retains the generic alpha and coverage stages; only its
      * known blend equation and 16-bit store are fused. */
+    const bool pixel_over_memory_one_cycle = blend->cycle_count == 1u &&
+        operation == RDP_BLEND_OP_PIXEL_OVER_MEMORY;
+    const bool pixel_over_memory_two_cycle = blend->cycle_count == 2u &&
+        blend->program.operation[0] == RDP_BLEND_OP_PIXEL_PASSTHROUGH &&
+        blend->program.operation[1] == RDP_BLEND_OP_PIXEL_OVER_MEMORY;
     if (plan->framebuffer == RDP_BLOCK_FRAMEBUFFER_16 &&
-        blend->cycle_count == 1u && blend->force_blend &&
-        operation == RDP_BLEND_OP_PIXEL_OVER_MEMORY &&
+        (pixel_over_memory_one_cycle || pixel_over_memory_two_cycle) &&
+        blend->force_blend &&
         !primitive->fragment.color_on_cvg &&
         !(plan->stages & RDP_BLOCK_STAGE_DEPTH_LATE))
         return RDP_FRAGMENT_FINISH_PIXEL_OVER_MEMORY16;

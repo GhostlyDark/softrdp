@@ -138,8 +138,19 @@ typedef enum rdp_combiner_operation {
     RDP_COMBINER_OP_GENERIC = 0,
     /* RGB = texel0 * shade; alpha = shade alpha. */
     RDP_COMBINER_OP_TEXEL0_SHADE_RGB_SHADE_ALPHA,
+    /* RGBA = texel0 * shade. */
+    RDP_COMBINER_OP_TEXEL0_SHADE_RGBA,
     /* RGBA = texel0. */
-    RDP_COMBINER_OP_TEXEL0_PASSTHROUGH
+    RDP_COMBINER_OP_TEXEL0_PASSTHROUGH,
+    /* LOD-interpolate texel RGB, take texel1 alpha, then shade RGB/alpha. */
+    RDP_COMBINER_OP_TEXEL01_LOD_RGB_SHADE,
+    /* Primitive-white texel RGB/alpha modulation; cycle 1 is identity. */
+    RDP_COMBINER_OP_TEXEL0_PRIMITIVE_WHITE_TEXEL1_ALPHA,
+    /* RGB = texel0 * shade; both combiner alpha outputs are zero. */
+    RDP_COMBINER_OP_TEXEL0_SHADE_RGB_ZERO_ALPHA,
+    /* Constant-refined forms that remove the interpolation multiplies. */
+    RDP_COMBINER_OP_TEXEL01_ENV_HALF_SHADE_RGB,
+    RDP_COMBINER_OP_TEXEL01_PRIMITIVE_ALPHA_255
 } rdp_combiner_operation;
 
 typedef struct rdp_blender_cycle {

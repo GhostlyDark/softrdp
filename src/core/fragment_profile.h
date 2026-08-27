@@ -31,7 +31,13 @@ typedef struct sr_fragment_profile {
     uint64_t combiner_total_lanes;
     uint64_t combiner_generic_lanes;
     uint64_t combiner_texel0_shade_lanes;
+    uint64_t combiner_texel0_shade_rgba_lanes;
     uint64_t combiner_texel0_passthrough_lanes;
+    uint64_t combiner_texel01_lod_rgb_shade_lanes;
+    uint64_t combiner_texel0_primitive_white_texel1_alpha_lanes;
+    uint64_t combiner_texel0_shade_rgb_zero_alpha_lanes;
+    uint64_t combiner_texel01_env_half_shade_lanes;
+    uint64_t combiner_texel01_primitive_alpha_255_lanes;
     uint64_t combiner_specialized_lanes;
     uint64_t generic_pixels;
     uint64_t opaque16_pixels;
