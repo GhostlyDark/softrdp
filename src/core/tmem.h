@@ -260,6 +260,15 @@ static inline bool tmem_resolve_texel_address_raw(const rdp_tile *tile,
     return false;
 }
 
+/* When TLUT lookup is enabled, the texture fetch is confined to TMEM's lower
+ * 2 KiB bank.  The upper bank is then addressed separately by the palette
+ * lookup.  In particular, a SetTile TMEM value of 0x100 (byte address 0x800)
+ * aliases byte zero for the source texel; several games rely on this. */
+static inline uint32_t tmem_tlut_texel_byte(uint32_t byte)
+{
+    return byte & 0x7ffu;
+}
+
 static inline bool tmem_resolve_texel_coord(const tmem_state *tmem,
                                             const rdp_texture_sample_state *sample,
                                             int32_t s,
@@ -480,6 +489,8 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
         (tile->size == RDP_SIZE_4BPP || tile->size == RDP_SIZE_8BPP ||
          (sample->tlut_wide_index && tile->size == RDP_SIZE_16BPP));
     if (indexed_tlut) {
+        address.byte = tmem_tlut_texel_byte(address.byte);
+        address.byte2 = tmem_tlut_texel_byte(address.byte2);
         uint32_t index;
         if (tile->size == RDP_SIZE_4BPP && address.bytes == 1) {
             const uint8_t packed = tmem->bytes[address.byte];
@@ -784,6 +795,7 @@ static inline bool tmem_fetch_compact_local(const tmem_state *tmem,
         return true;
     }
     if (sample->sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP) {
+        address.byte = tmem_tlut_texel_byte(address.byte);
         const uint8_t packed = tmem->bytes[address.byte];
         const uint32_t index = ((uint32_t)sample->tile.palette << 4) |
             (address.subtexel ? (packed & 0xfu) : (packed >> 4));
@@ -810,7 +822,8 @@ static inline bool tmem_fetch_compact_local(const tmem_state *tmem,
         *color = (rdp_color){ intensity, intensity, intensity, alpha };
         return true;
     }
-    const uint32_t palette_addr = 0x800u + (uint32_t)tmem->bytes[address.byte] * 8u;
+    const uint32_t palette_addr = 0x800u +
+        (uint32_t)tmem->bytes[tmem_tlut_texel_byte(address.byte)] * 8u;
     if (palette_addr + 1u >= SR_TMEM_SIZE) return false;
     const uint16_t entry = tmem_read_native16(tmem, palette_addr);
     if (sample->tlut_ia) {
@@ -1163,6 +1176,8 @@ tmem_sample_compact_bilerp_block_impl(
     const bool mid_texel = sample->mid_texel;
     const bool tlut_ia = sample->tlut_ia;
     const uint8_t palette = tile->palette;
+    const bool tlut_fetch = sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP ||
+                            sampler_class == RDP_SAMPLER_CI8_TLUT_BILERP;
 
     uint16_t ok_mask = 0;
     for (uint32_t lane = 0; lane < count; lane++) {
@@ -1202,6 +1217,7 @@ tmem_sample_compact_bilerp_block_impl(
                     byte = (tmem_base + (lt) * stride + ((ls) ^ rxor)) ^ 3u;      \
                     subtexel = 0u;                                                \
                 }                                                                 \
+                if (tlut_fetch) byte = tmem_tlut_texel_byte(byte);                \
                 if (byte >= SR_TMEM_SIZE) goto lane_fallback;                     \
                 if (!tmem_compact_decode_texel(tmem, byte, subtexel,             \
                         sampler_class, tlut_ia, palette, &(dst)))                 \
@@ -1252,6 +1268,7 @@ tmem_sample_compact_bilerp_block_impl(
                 byte = (tmem_base + t0 * stride + (s0 ^ rxor)) ^ 3u;
                 subtexel = 0u;
             }
+            if (tlut_fetch) byte = tmem_tlut_texel_byte(byte);
             if (byte >= SR_TMEM_SIZE) continue;
             rdp_color result;
             if (!tmem_compact_decode_texel(tmem, byte, subtexel, sampler_class,

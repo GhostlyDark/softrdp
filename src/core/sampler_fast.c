@@ -310,7 +310,7 @@ uint16_t sampler_fast_sample_ci4_tlut_point_packet(
         const uint32_t row_xor = (local_t & 1u) ? 4u : 0u;
         const uint32_t logical = tmem_base + local_t * stride +
             ((local_s >> 1) ^ row_xor);
-        const uint32_t byte = (logical & 0xfffu) ^ 3u;
+        const uint32_t byte = tmem_tlut_texel_byte((logical & 0xfffu) ^ 3u);
         if (!tmem_compact_decode_texel(
                 tmem, byte, (uint8_t)(local_s & 1u),
                 RDP_SAMPLER_CI4_TLUT_POINT, tlut_ia, palette, &out[lane]))
@@ -344,6 +344,9 @@ static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
     const bool is_4bpp = tile->size == RDP_SIZE_4BPP;
     const bool tlut_ia = sample->tlut_ia;
     const uint8_t palette = tile->palette;
+    /* This loop also serves non-TLUT I/IA formats, which retain the upper bank. */
+    const uint32_t address_mask =
+        sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP ? 0x7ffu : UINT32_MAX;
 
     uint16_t ok_mask = 0;
     for (uint32_t lane = 0; lane < count; lane++) {
@@ -367,10 +370,12 @@ static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
                 uint32_t byte;                                                    \
                 uint8_t subtexel = 0u;                                            \
                 if (is_4bpp) {                                                    \
-                    byte = (tmem_base + (lt) * stride + (((ls) >> 1) ^ rxor)) ^ 3u;\
+                    byte = ((tmem_base + (lt) * stride +                        \
+                        (((ls) >> 1) ^ rxor)) ^ 3u) & address_mask;              \
                     subtexel = (uint8_t)((ls) & 1u);                              \
                 } else {                                                          \
-                    byte = (tmem_base + (lt) * stride + ((ls) ^ rxor)) ^ 3u;      \
+                    byte = ((tmem_base + (lt) * stride + ((ls) ^ rxor)) ^ 3u)    \
+                        & address_mask;                                          \
                 }                                                                 \
                 if (byte >= SR_TMEM_SIZE ||                                       \
                     !tmem_compact_decode_texel(tmem, byte, subtexel,              \
@@ -403,10 +408,12 @@ static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
             uint32_t byte;
             uint8_t subtexel = 0u;
             if (is_4bpp) {
-                byte = (tmem_base + t0 * stride + ((s0 >> 1) ^ rxor)) ^ 3u;
+                byte = ((tmem_base + t0 * stride + ((s0 >> 1) ^ rxor)) ^ 3u)
+                    & address_mask;
                 subtexel = (uint8_t)(s0 & 1u);
             } else {
-                byte = (tmem_base + t0 * stride + (s0 ^ rxor)) ^ 3u;
+                byte = ((tmem_base + t0 * stride + (s0 ^ rxor)) ^ 3u)
+                    & address_mask;
             }
             if (byte >= SR_TMEM_SIZE) continue;
             if (!tmem_compact_decode_texel(tmem, byte, subtexel,
