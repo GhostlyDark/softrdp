@@ -158,6 +158,10 @@ static void pipeline_compile_texture(rdp_texture_sample_state *texture,
         texture->sampler_class = texture->bilerp && texture->sample_quad
             ? RDP_SAMPLER_RGBA16_BILERP : RDP_SAMPLER_RGBA16_POINT;
     } else if (texture->bilerp && texture->sample_quad &&
+               texture->tile.format == RDP_FORMAT_CI &&
+               texture->tile.size == RDP_SIZE_4BPP && texture->tlut_enable) {
+        texture->sampler_class = RDP_SAMPLER_CI4_TLUT_BILERP;
+    } else if (texture->bilerp && texture->sample_quad &&
                texture->tile.format == RDP_FORMAT_I && texture->tile.size == RDP_SIZE_4BPP) {
         texture->sampler_class = RDP_SAMPLER_I4_BILERP;
     } else if (texture->bilerp && texture->sample_quad &&
@@ -324,6 +328,8 @@ static void pipeline_compile_block_plan(rdp_primitive_state *primitive,
                 ? RDP_BLOCK_SAMPLER_RGBA16_POINT
                 : primitive->texture.sampler_class == RDP_SAMPLER_I4_BILERP
                     ? RDP_BLOCK_SAMPLER_I4_BILERP
+                    : primitive->texture.sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP
+                        ? RDP_BLOCK_SAMPLER_CI4_TLUT_BILERP
                     : primitive->texture.sampler_class == RDP_SAMPLER_CI8_TLUT_BILERP
                         ? RDP_BLOCK_SAMPLER_CI8_TLUT_BILERP
                         : primitive->texture.sampler_class == RDP_SAMPLER_I8_BILERP

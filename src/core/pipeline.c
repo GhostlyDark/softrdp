@@ -249,7 +249,8 @@ static inline bool sampler_batchable_compact(const rdp_texture_sample_state *s)
 {
     const rdp_sampler_class sc = s->sampler_class;
     return s->tile_index < 8u && s->width && s->height &&
-           (sc == RDP_SAMPLER_I4_BILERP || sc == RDP_SAMPLER_CI8_TLUT_BILERP ||
+           (sc == RDP_SAMPLER_I4_BILERP || sc == RDP_SAMPLER_CI4_TLUT_BILERP ||
+            sc == RDP_SAMPLER_CI8_TLUT_BILERP ||
             sc == RDP_SAMPLER_I8_BILERP || sc == RDP_SAMPLER_IA8_BILERP);
 }
 
@@ -312,7 +313,7 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
                 texel0_sample_mask(primitive, block->active_mask, count);
             rdp_color texels[RDP_PACKET_LANES];
             const uint16_t ok = rgba16_batched
-                ? tmem_sample_rgba16_bilerp_block(
+                ? sampler_fast_sample_rgba16_packet(
                     tmem, &primitive->texture, block->sample_s, block->sample_t,
                     sample_mask, count, texels)
                 : sampler_fast_sample_compact_packet(
@@ -1071,7 +1072,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                         texel0_sample_mask(primitive, live_mask, count);
                     rdp_color texels[RDP_PACKET_LANES];
                     const uint16_t ok = rgba16_batched
-                        ? tmem_sample_rgba16_bilerp_block(
+                        ? sampler_fast_sample_rgba16_packet(
                             primitive->tmem, &primitive->texture, s_arr, t_arr,
                             sample_mask, count, texels)
                         : sampler_fast_sample_compact_packet(

@@ -783,6 +783,21 @@ static inline bool tmem_fetch_compact_local(const tmem_state *tmem,
         *color = (rdp_color){ intensity, intensity, intensity, intensity };
         return true;
     }
+    if (sample->sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP) {
+        const uint8_t packed = tmem->bytes[address.byte];
+        const uint32_t index = ((uint32_t)sample->tile.palette << 4) |
+            (address.subtexel ? (packed & 0xfu) : (packed >> 4));
+        const uint32_t palette_addr = 0x800u + index * 8u;
+        if (palette_addr + 1u >= SR_TMEM_SIZE) return false;
+        const uint16_t entry = tmem_read_native16(tmem, palette_addr);
+        if (sample->tlut_ia) {
+            const uint8_t intensity = (uint8_t)(entry >> 8);
+            *color = (rdp_color){ intensity, intensity, intensity, (uint8_t)entry };
+        } else {
+            *color = tmem_rgba16_decode_table[entry];
+        }
+        return true;
+    }
     if (sample->sampler_class == RDP_SAMPLER_I8_BILERP) {
         const uint8_t intensity = tmem->bytes[address.byte];
         *color = (rdp_color){ intensity, intensity, intensity, intensity };
@@ -1052,13 +1067,29 @@ static inline uint16_t tmem_sample_rgba16_bilerp_block(
 static inline bool tmem_compact_decode_texel(const tmem_state *tmem,
                                              uint32_t byte, uint8_t subtexel,
                                              rdp_sampler_class sampler_class,
-                                             bool tlut_ia, rdp_color *color)
+                                             bool tlut_ia, uint8_t palette,
+                                             rdp_color *color)
 {
     if (sampler_class == RDP_SAMPLER_I4_BILERP) {
         const uint8_t packed = tmem->bytes[byte];
         const uint8_t intensity = expand_4_to_8(
             subtexel ? (packed & 0xfu) : (packed >> 4));
         *color = (rdp_color){ intensity, intensity, intensity, intensity };
+        return true;
+    }
+    if (sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP) {
+        const uint8_t packed = tmem->bytes[byte];
+        const uint32_t index = ((uint32_t)palette << 4) |
+            (subtexel ? (packed & 0xfu) : (packed >> 4));
+        const uint32_t palette_addr = 0x800u + index * 8u;
+        if (palette_addr + 1u >= SR_TMEM_SIZE) return false;
+        const uint16_t entry = tmem_read_native16(tmem, palette_addr);
+        if (tlut_ia) {
+            const uint8_t intensity = (uint8_t)(entry >> 8);
+            *color = (rdp_color){ intensity, intensity, intensity, (uint8_t)entry };
+        } else {
+            *color = tmem_rgba16_decode_table[entry];
+        }
         return true;
     }
     if (sampler_class == RDP_SAMPLER_I8_BILERP) {
@@ -1086,20 +1117,24 @@ static inline bool tmem_compact_decode_texel(const tmem_state *tmem,
 }
 
 /*
- * Batched compact (I4 / I8 / IA8 / CI8-TLUT) bilinear sampler. Same
+ * Batched compact (I4 / CI4-TLUT / I8 / IA8 / CI8-TLUT) bilinear sampler. Same
  * invariant-hoisting rationale as tmem_sample_rgba16_bilerp_block; only the
  * texel fetch differs (4bpp/8bpp address resolution plus format-specific
  * decode inlined from tmem_fetch_compact_local). Semantically identical to a
  * per-lane tmem_sample_compact_bilerp_fixed5.
  */
-static inline uint16_t tmem_sample_compact_bilerp_block(
+static inline __attribute__((always_inline)) uint16_t
+tmem_sample_compact_bilerp_block_impl(
     const tmem_state *tmem,
     const rdp_texture_sample_state *sample,
     const int32_t *s_fixed,
     const int32_t *t_fixed,
     uint16_t lanes,
     uint32_t count,
-    rdp_color *out)
+    rdp_color *out,
+    rdp_sampler_class sampler_class,
+    bool is_4bpp,
+    bool valid_size)
 {
     if (!sample->width || !sample->height) {
         return 0;
@@ -1125,10 +1160,8 @@ static inline uint16_t tmem_sample_compact_bilerp_block(
     const uint32_t tmem_base = tile->tmem;
     const uint32_t stride = sample->stride;
     const bool mid_texel = sample->mid_texel;
-    const rdp_sampler_class sampler_class = sample->sampler_class;
     const bool tlut_ia = sample->tlut_ia;
-    const bool is_4bpp = tile->size == RDP_SIZE_4BPP;
-    const bool valid_size = tile->size == RDP_SIZE_4BPP || tile->size == RDP_SIZE_8BPP;
+    const uint8_t palette = tile->palette;
 
     uint16_t ok_mask = 0;
     for (uint32_t lane = 0; lane < count; lane++) {
@@ -1170,7 +1203,8 @@ static inline uint16_t tmem_sample_compact_bilerp_block(
                 }                                                                 \
                 if (byte >= SR_TMEM_SIZE) goto lane_fallback;                     \
                 if (!tmem_compact_decode_texel(tmem, byte, subtexel,             \
-                        sampler_class, tlut_ia, &(dst))) goto lane_fallback;      \
+                        sampler_class, tlut_ia, palette, &(dst)))                 \
+                    goto lane_fallback;                                           \
             } while (0)
 
         rdp_color result;
@@ -1220,13 +1254,29 @@ static inline uint16_t tmem_sample_compact_bilerp_block(
             if (byte >= SR_TMEM_SIZE) continue;
             rdp_color result;
             if (!tmem_compact_decode_texel(tmem, byte, subtexel, sampler_class,
-                                           tlut_ia, &result)) continue;
+                                           tlut_ia, palette, &result)) continue;
             out[lane] = result;
             ok_mask |= bit;
         }
         #undef TMEM_COMPACT_TAP
     }
     return ok_mask;
+}
+
+static inline uint16_t tmem_sample_compact_bilerp_block(
+    const tmem_state *tmem,
+    const rdp_texture_sample_state *sample,
+    const int32_t *s_fixed,
+    const int32_t *t_fixed,
+    uint16_t lanes,
+    uint32_t count,
+    rdp_color *out)
+{
+    const bool is_4bpp = sample->tile.size == RDP_SIZE_4BPP;
+    const bool valid_size = is_4bpp || sample->tile.size == RDP_SIZE_8BPP;
+    return tmem_sample_compact_bilerp_block_impl(
+        tmem, sample, s_fixed, t_fixed, lanes, count, out,
+        sample->sampler_class, is_4bpp, valid_size);
 }
 
 typedef struct tmem_bilerp_footprint {
@@ -1302,6 +1352,7 @@ static inline bool tmem_sample_color_fixed5_raw(const tmem_state *tmem, const rd
         if (sample->sampler_class == RDP_SAMPLER_RGBA16_POINT)
             return tmem_sample_rgba16_point_fixed5(tmem, sample, s_fixed, t_fixed, color);
         if (sample->sampler_class == RDP_SAMPLER_I4_BILERP ||
+            sample->sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP ||
             sample->sampler_class == RDP_SAMPLER_CI8_TLUT_BILERP ||
             sample->sampler_class == RDP_SAMPLER_I8_BILERP ||
             sample->sampler_class == RDP_SAMPLER_IA8_BILERP)

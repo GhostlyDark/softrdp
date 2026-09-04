@@ -16,6 +16,9 @@ void sampler_fast_compile(rdp_texture_sample_state *sample)
     case RDP_SAMPLER_I4_BILERP:
         sample->sampler_operation = RDP_SAMPLER_OP_I4_BILERP;
         break;
+    case RDP_SAMPLER_CI4_TLUT_BILERP:
+        sample->sampler_operation = RDP_SAMPLER_OP_CI4_TLUT_BILERP;
+        break;
     case RDP_SAMPLER_CI8_TLUT_BILERP:
         sample->sampler_operation = RDP_SAMPLER_OP_CI8_TLUT_BILERP;
         break;
@@ -41,12 +44,99 @@ void sampler_fast_compile(rdp_texture_sample_state *sample)
 
     sample->wrap_mask_s = (uint16_t)((1u << tile->mask_s) - 1u);
     sample->wrap_mask_t = (uint16_t)((1u << tile->mask_t) - 1u);
-    if (sample->sampler_class == RDP_SAMPLER_I4_BILERP)
+    if (sample->sampler_class == RDP_SAMPLER_RGBA16_BILERP)
+        sample->sampler_operation = RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP;
+    else if (sample->sampler_class == RDP_SAMPLER_I4_BILERP)
         sample->sampler_operation = RDP_SAMPLER_OP_I4_BILERP_MASK_WRAP;
     else if (sample->sampler_class == RDP_SAMPLER_I8_BILERP)
         sample->sampler_operation = RDP_SAMPLER_OP_I8_BILERP_MASK_WRAP;
     else if (sample->sampler_class == RDP_SAMPLER_IA8_BILERP)
         sample->sampler_operation = RDP_SAMPLER_OP_IA8_BILERP_MASK_WRAP;
+}
+
+/* RGBA16 mask-wrap counterpart to the compact packet kernel below. Both axes
+ * resolve to their power-of-two periods, so no general axis resolver remains
+ * in the lane loop. RGBA16 words retain the RDP's odd-row XOR and TMEM wrap. */
+static SR_ALWAYS_INLINE uint16_t sample_rgba16_mask_wrap_packet(
+    const tmem_state *tmem,
+    const rdp_texture_sample_state *sample,
+    const int32_t *s_fixed,
+    const int32_t *t_fixed,
+    uint16_t lanes,
+    uint32_t count,
+    rdp_color *out)
+{
+    const rdp_tile *tile = &sample->tile;
+    const uint8_t shift_s = tile->shift_s;
+    const uint8_t shift_t = tile->shift_t;
+    const int32_t origin_s = (int32_t)tile->sl << 3;
+    const int32_t origin_t = (int32_t)tile->tl << 3;
+    const uint32_t mask_s = sample->wrap_mask_s;
+    const uint32_t mask_t = sample->wrap_mask_t;
+    const uint32_t tmem_base = tile->tmem;
+    const uint32_t stride = sample->stride;
+    uint16_t ok_mask = 0;
+
+    for (uint32_t lane = 0; lane < count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(lanes & bit)) continue;
+
+        const int32_t shifted_s = shift_tile_coord_fixed5(s_fixed[lane], shift_s);
+        const int32_t shifted_t = shift_tile_coord_fixed5(t_fixed[lane], shift_t);
+        const int32_t relative_s = shifted_s - origin_s;
+        const int32_t relative_t = shifted_t - origin_t;
+        const uint32_t s0 = (uint32_t)fixed5_floor_to_texel(relative_s) & mask_s;
+        const uint32_t t0 = (uint32_t)fixed5_floor_to_texel(relative_t) & mask_t;
+        const uint32_t s1 = (s0 + 1u) & mask_s;
+        const uint32_t t1 = (t0 + 1u) & mask_t;
+        const uint32_t frac_s = (uint32_t)relative_s & 31u;
+        const uint32_t frac_t = (uint32_t)relative_t & 31u;
+
+        #define TMEM_RGBA16_MASK_WRAP_TAP(dst, ls, lt)                           \
+            do {                                                                  \
+                const uint32_t logical = tmem_base + (lt) * stride + (ls) * 2u;  \
+                const uint32_t byte = tmem_physical_word_byte(                   \
+                    (logical ^ (((lt) & 1u) ? 4u : 0u)) & 0xfffu);               \
+                const uint16_t texel = tmem_read_native16(tmem, byte);            \
+                (dst) = tmem_rgba16_decode_table[texel];                          \
+            } while (0)
+
+        rdp_color result;
+        if (frac_s + frac_t >= 32u) {
+            rdp_color c11, c10, c01;
+            TMEM_RGBA16_MASK_WRAP_TAP(c11, s1, t1);
+            TMEM_RGBA16_MASK_WRAP_TAP(c10, s1, t0);
+            TMEM_RGBA16_MASK_WRAP_TAP(c01, s0, t1);
+            result = bilerp_3tap_color(c11, c10, c01,
+                                       32u - frac_t, 32u - frac_s);
+        } else {
+            rdp_color c00, c10, c01;
+            TMEM_RGBA16_MASK_WRAP_TAP(c00, s0, t0);
+            TMEM_RGBA16_MASK_WRAP_TAP(c10, s1, t0);
+            TMEM_RGBA16_MASK_WRAP_TAP(c01, s0, t1);
+            result = bilerp_3tap_color(c00, c10, c01, frac_s, frac_t);
+        }
+        out[lane] = result;
+        ok_mask |= bit;
+        #undef TMEM_RGBA16_MASK_WRAP_TAP
+    }
+    return ok_mask;
+}
+
+uint16_t sampler_fast_sample_rgba16_packet(
+    const tmem_state *tmem,
+    const rdp_texture_sample_state *sample,
+    const int32_t *s_fixed,
+    const int32_t *t_fixed,
+    uint16_t lanes,
+    uint32_t count,
+    rdp_color *out)
+{
+    if (sample->sampler_operation == RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP)
+        return sample_rgba16_mask_wrap_packet(tmem, sample, s_fixed, t_fixed,
+                                               lanes, count, out);
+    return tmem_sample_rgba16_bilerp_block(tmem, sample, s_fixed, t_fixed,
+                                            lanes, count, out);
 }
 
 /* The operation compiler guarantees that both extents cover their complete
@@ -101,7 +191,7 @@ static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
                 }                                                                 \
                 if (byte >= SR_TMEM_SIZE ||                                       \
                     !tmem_compact_decode_texel(tmem, byte, subtexel,              \
-                        sampler_class, false, &(dst))) goto lane_fallback;        \
+                        sampler_class, false, 0u, &(dst))) goto lane_fallback;    \
             } while (0)
 
         rdp_color result;
@@ -136,13 +226,29 @@ static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
             }
             if (byte >= SR_TMEM_SIZE) continue;
             if (!tmem_compact_decode_texel(tmem, byte, subtexel,
-                                           sampler_class, false, &out[lane]))
+                                           sampler_class, false, 0u, &out[lane]))
                 continue;
             ok_mask |= bit;
         }
         #undef TMEM_MASK_WRAP_TAP
     }
     return ok_mask;
+}
+
+/* Keep the large CI4/TLUT loop out of the shared compact dispatcher. The
+ * implementation is still fully specialized inside this packet entry, while
+ * unrelated compact formats pay only the operation switch they already use. */
+static __attribute__((noinline)) uint16_t sample_ci4_tlut_bilerp_packet(
+    const tmem_state *tmem,
+    const rdp_texture_sample_state *sample,
+    const int32_t *s_fixed,
+    const int32_t *t_fixed,
+    uint16_t lanes,
+    uint32_t count,
+    rdp_color *out)
+{
+    return tmem_sample_compact_bilerp_block_impl(tmem, sample, s_fixed,
+        t_fixed, lanes, count, out, RDP_SAMPLER_CI4_TLUT_BILERP, true, true);
 }
 
 uint16_t sampler_fast_sample_compact_packet(
@@ -155,6 +261,9 @@ uint16_t sampler_fast_sample_compact_packet(
     rdp_color *out)
 {
     switch (sample->sampler_operation) {
+    case RDP_SAMPLER_OP_CI4_TLUT_BILERP:
+        return sample_ci4_tlut_bilerp_packet(tmem, sample, s_fixed, t_fixed,
+                                              lanes, count, out);
     case RDP_SAMPLER_OP_I4_BILERP_MASK_WRAP:
         return sample_compact_mask_wrap_packet(tmem, sample, s_fixed, t_fixed,
             lanes, count, out, RDP_SAMPLER_I4_BILERP);
