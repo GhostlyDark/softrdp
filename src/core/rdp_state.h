@@ -288,7 +288,8 @@ typedef enum rdp_sampler_operation {
     RDP_SAMPLER_OP_IA8_BILERP_MASK_WRAP,
     RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP,
     RDP_SAMPLER_OP_CI4_TLUT_BILERP_MASK_WRAP,
-    RDP_SAMPLER_OP_CI4_TLUT_POINT
+    RDP_SAMPLER_OP_CI4_TLUT_POINT,
+    RDP_SAMPLER_OP_RGBA16_BILERP_SINGLE_ROW
 } rdp_sampler_operation;
 
 typedef struct rdp_texture_sample_state {

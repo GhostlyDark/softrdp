@@ -39,10 +39,18 @@ void sampler_fast_compile(rdp_texture_sample_state *sample)
     }
 
     const rdp_tile *tile = &sample->tile;
+    /* Both vertical taps must resolve successfully to row zero, for every T.
+     * The bound check matters: height alone does not guarantee that. */
+    if (sample->sampler_class == RDP_SAMPLER_RGBA16_BILERP &&
+        sample->tile_index < 8u && sample->width && sample->height == 1u &&
+        sample->bounds.th <= sample->bounds.tl &&
+        (tile->clamp_t || !tile->mask_t)) {
+        sample->sampler_operation = RDP_SAMPLER_OP_RGBA16_BILERP_SINGLE_ROW;
+        return;
+    }
     const bool mask_wrap = tile->mask_s && tile->mask_t &&
         !tile->clamp_s && !tile->clamp_t &&
         !tile->mirror_s && !tile->mirror_t &&
-        !sample->mid_texel &&
         sample->width >= (1u << tile->mask_s) &&
         sample->height >= (1u << tile->mask_t);
     if (!mask_wrap) return;
@@ -51,6 +59,8 @@ void sampler_fast_compile(rdp_texture_sample_state *sample)
     sample->wrap_mask_t = (uint16_t)((1u << tile->mask_t) - 1u);
     if (sample->sampler_class == RDP_SAMPLER_RGBA16_BILERP)
         sample->sampler_operation = RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP;
+    else if (sample->mid_texel)
+        return;
     else if (sample->sampler_class == RDP_SAMPLER_I4_BILERP)
         sample->sampler_operation = RDP_SAMPLER_OP_I4_BILERP_MASK_WRAP;
     else if (sample->sampler_class == RDP_SAMPLER_I8_BILERP)
@@ -84,7 +94,8 @@ static SR_ALWAYS_INLINE uint16_t sample_rgba16_mask_wrap_packet(
     const int32_t *t_fixed,
     uint16_t lanes,
     uint32_t count,
-    rdp_color *out)
+    rdp_color *out,
+    bool mid_texel)
 {
     const rdp_tile *tile = &sample->tile;
     const uint8_t shift_s = tile->shift_s;
@@ -122,7 +133,19 @@ static SR_ALWAYS_INLINE uint16_t sample_rgba16_mask_wrap_packet(
             } while (0)
 
         rdp_color result;
-        if (frac_s + frac_t >= 32u) {
+        if (mid_texel && frac_s == 16u && frac_t == 16u) {
+            rdp_color c00, c10, c01, c11;
+            TMEM_RGBA16_MASK_WRAP_TAP(c00, s0, t0);
+            TMEM_RGBA16_MASK_WRAP_TAP(c10, s1, t0);
+            TMEM_RGBA16_MASK_WRAP_TAP(c01, s0, t1);
+            TMEM_RGBA16_MASK_WRAP_TAP(c11, s1, t1);
+            result = (rdp_color){
+                (uint8_t)(((uint32_t)c00.r + c10.r + c01.r + c11.r + 2u) >> 2),
+                (uint8_t)(((uint32_t)c00.g + c10.g + c01.g + c11.g + 2u) >> 2),
+                (uint8_t)(((uint32_t)c00.b + c10.b + c01.b + c11.b + 2u) >> 2),
+                (uint8_t)(((uint32_t)c00.a + c10.a + c01.a + c11.a + 2u) >> 2)
+            };
+        } else if (frac_s + frac_t >= 32u) {
             rdp_color c11, c10, c01;
             TMEM_RGBA16_MASK_WRAP_TAP(c11, s1, t1);
             TMEM_RGBA16_MASK_WRAP_TAP(c10, s1, t0);
@@ -143,6 +166,77 @@ static SR_ALWAYS_INLINE uint16_t sample_rgba16_mask_wrap_packet(
     return ok_mask;
 }
 
+/* Singleton-height clamped textures are one-dimensional. Upper/lower triangle
+ * filtering reduces to the same S interpolation; the mid-texel four-tap
+ * average also reduces to it at frac_s == 16, with identical rounding.
+ * Keep the uniform-coordinate check local to this operation. */
+static __attribute__((noinline)) uint16_t sample_rgba16_single_row_packet(
+    const tmem_state *tmem,
+    const rdp_texture_sample_state *sample,
+    const int32_t *s_fixed,
+    uint16_t lanes,
+    uint32_t count,
+    rdp_color *out)
+{
+    lanes &= count >= 16u ? 0xffffu : (uint16_t)((1u << count) - 1u);
+    if (!lanes) return 0u;
+    const uint32_t first = (uint32_t)__builtin_ctz((unsigned)lanes);
+    const int32_t first_s = s_fixed[first];
+    bool uniform = true;
+    for (uint32_t lane = first + 1u; lane < count; lane++) {
+        if ((lanes & (1u << lane)) && s_fixed[lane] != first_s) {
+            uniform = false;
+            break;
+        }
+    }
+    const uint16_t work_mask = uniform ? (uint16_t)(1u << first) : lanes;
+    const uint32_t work_count = uniform ? first + 1u : count;
+    const rdp_tile *tile = &sample->tile;
+    const uint8_t shift_s = tile->shift_s;
+    const int32_t origin_s = (int32_t)tile->sl << 3;
+    const int32_t hi_s = sample->bounds.sh >= sample->bounds.sl
+        ? (int32_t)(sample->bounds.sh - sample->bounds.sl) : 0;
+    const uint32_t width = sample->width;
+    const bool clamp_s = tile->clamp_s || !tile->mask_s;
+    const bool mirror_s = tile->mirror_s != 0;
+    const uint8_t mask_s = tile->mask_s;
+    const uint32_t tmem_base = tile->tmem;
+    uint16_t ok_mask = 0u;
+    for (uint32_t lane = first; lane < work_count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(work_mask & bit)) continue;
+        const int32_t relative_s =
+            shift_tile_coord_fixed5(s_fixed[lane], shift_s) - origin_s;
+        uint32_t s0, s1;
+        /* Resolve both even when a weight is zero, preserving failure masks. */
+        if (!resolve_tile_axis(fixed5_floor_to_texel(relative_s), 0,
+                               hi_s, width, clamp_s, mirror_s, mask_s, &s0) ||
+            !resolve_tile_axis(fixed5_floor_to_texel(relative_s + 32), 0,
+                               hi_s, width, clamp_s, mirror_s, mask_s, &s1))
+            continue;
+        const uint32_t byte0 = tmem_physical_word_byte(
+            (tmem_base + s0 * 2u) & 0xfffu);
+        rdp_color result = tmem_rgba16_decode_table[tmem_read_native16(tmem, byte0)];
+        const uint32_t frac_s = (uint32_t)relative_s & 31u;
+        if (s0 != s1 && frac_s) {
+            const uint32_t byte1 = tmem_physical_word_byte(
+                (tmem_base + s1 * 2u) & 0xfffu);
+            const rdp_color edge = tmem_rgba16_decode_table[
+                tmem_read_native16(tmem, byte1)];
+            result = bilerp_3tap_color(result, edge, result, frac_s, 0u);
+        }
+        out[lane] = result;
+        ok_mask |= bit;
+    }
+    if (uniform && ok_mask) {
+        const rdp_color result = out[first];
+        for (uint32_t lane = first + 1u; lane < count; lane++)
+            if (lanes & (1u << lane)) out[lane] = result;
+        return lanes;
+    }
+    return ok_mask;
+}
+
 uint16_t sampler_fast_sample_rgba16_packet(
     const tmem_state *tmem,
     const rdp_texture_sample_state *sample,
@@ -152,9 +246,17 @@ uint16_t sampler_fast_sample_rgba16_packet(
     uint32_t count,
     rdp_color *out)
 {
-    if (sample->sampler_operation == RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP)
+    if (sample->sampler_operation == RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP) {
+        if (sample->mid_texel)
+            return sample_rgba16_mask_wrap_packet(tmem, sample, s_fixed,
+                                                   t_fixed, lanes, count, out,
+                                                   true);
         return sample_rgba16_mask_wrap_packet(tmem, sample, s_fixed, t_fixed,
-                                               lanes, count, out);
+                                               lanes, count, out, false);
+    }
+    if (sample->sampler_operation == RDP_SAMPLER_OP_RGBA16_BILERP_SINGLE_ROW)
+        return sample_rgba16_single_row_packet(tmem, sample, s_fixed,
+                                                lanes, count, out);
     return tmem_sample_rgba16_bilerp_block(tmem, sample, s_fixed, t_fixed,
                                             lanes, count, out);
 }
