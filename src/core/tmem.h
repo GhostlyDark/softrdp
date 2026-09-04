@@ -1229,53 +1229,68 @@ static inline uint16_t tmem_sample_compact_bilerp_block(
     return ok_mask;
 }
 
-static inline bool tmem_sample_bilerp_compiled_fixed5(const tmem_state *tmem,
-                                                       const rdp_texture_sample_state *sample,
-                                                       int32_t s_fixed, int32_t t_fixed,
-                                                       rdp_color *color)
+typedef struct tmem_bilerp_footprint {
+    rdp_color c00, c10, c01, c11;
+    uint8_t frac_s, frac_t;
+} tmem_bilerp_footprint;
+
+/* Resolve and fetch the texture-unit footprint once. Normal bilerp and the
+ * coupled convert_one cycle differ only in how these four taps are reduced. */
+static inline bool tmem_fetch_bilerp_footprint_fixed5(
+    const tmem_state *tmem, const rdp_texture_sample_state *sample,
+    int32_t s_fixed, int32_t t_fixed, tmem_bilerp_footprint *footprint)
 {
     uint32_t local_s, local_t;
-    if (!color || !tmem_resolve_compiled_coord_fixed5(sample, s_fixed, t_fixed,
-                                                       &local_s, &local_t)) return false;
+    if (!footprint || !tmem_resolve_compiled_coord_fixed5(
+            sample, s_fixed, t_fixed, &local_s, &local_t)) return false;
 
-    {
-        uint32_t local_s1;
-        uint32_t local_t1;
-        rdp_color c00, c10, c01, c11;
-        const rdp_tile *tile = &sample->tile;
-        const int32_t shifted_s = shift_tile_coord_fixed5(s_fixed, tile->shift_s);
-        const int32_t shifted_t = shift_tile_coord_fixed5(t_fixed, tile->shift_t);
-        const int32_t rel_s = shifted_s - ((int32_t)tile->sl << 3);
-        const int32_t rel_t = shifted_t - ((int32_t)tile->tl << 3);
-        const uint32_t frac_s = (uint32_t)rel_s & 31u;
-        const uint32_t frac_t = (uint32_t)rel_t & 31u;
+    uint32_t local_s1, local_t1;
+    const rdp_tile *tile = &sample->tile;
+    const int32_t shifted_s = shift_tile_coord_fixed5(s_fixed, tile->shift_s);
+    const int32_t shifted_t = shift_tile_coord_fixed5(t_fixed, tile->shift_t);
+    footprint->frac_s = (uint8_t)(shifted_s - ((int32_t)tile->sl << 3)) & 31u;
+    footprint->frac_t = (uint8_t)(shifted_t - ((int32_t)tile->tl << 3)) & 31u;
+    return tmem_resolve_compiled_axis_shifted_fixed5(
+               sample, shifted_s + 32, true, &local_s1) &&
+           tmem_resolve_compiled_axis_shifted_fixed5(
+               sample, shifted_t + 32, false, &local_t1) &&
+           tmem_fetch_color_local(tmem, sample, local_s, local_t,
+                                  &footprint->c00) &&
+           tmem_fetch_color_local(tmem, sample, local_s1, local_t,
+                                  &footprint->c10) &&
+           tmem_fetch_color_local(tmem, sample, local_s, local_t1,
+                                  &footprint->c01) &&
+           tmem_fetch_color_local(tmem, sample, local_s1, local_t1,
+                                  &footprint->c11);
+}
 
-        if (tmem_resolve_compiled_axis_shifted_fixed5(sample, shifted_s + 32, true, &local_s1) &&
-            tmem_resolve_compiled_axis_shifted_fixed5(sample, shifted_t + 32, false, &local_t1) &&
-            tmem_fetch_color_local(tmem, sample, local_s, local_t, &c00) &&
-            tmem_fetch_color_local(tmem, sample, local_s1, local_t, &c10) &&
-            tmem_fetch_color_local(tmem, sample, local_s, local_t1, &c01) &&
-            tmem_fetch_color_local(tmem, sample, local_s1, local_t1, &c11)) {
-            if (sample->mid_texel && frac_s == 16u && frac_t == 16u) {
-                *color = (rdp_color){
-                    (uint8_t)(((uint32_t)c00.r + c10.r + c01.r + c11.r + 2u) >> 2),
-                    (uint8_t)(((uint32_t)c00.g + c10.g + c01.g + c11.g + 2u) >> 2),
-                    (uint8_t)(((uint32_t)c00.b + c10.b + c01.b + c11.b + 2u) >> 2),
-                    (uint8_t)(((uint32_t)c00.a + c10.a + c01.a + c11.a + 2u) >> 2)
-                };
-                return true;
-            }
-
-            if (frac_s + frac_t >= 32u) {
-                *color = bilerp_3tap_color(c11, c10, c01, 32u - frac_t, 32u - frac_s);
-            } else {
-                *color = bilerp_3tap_color(c00, c10, c01, frac_s, frac_t);
-            }
-            return true;
-        }
+static inline bool tmem_sample_bilerp_compiled_fixed5(
+    const tmem_state *tmem, const rdp_texture_sample_state *sample,
+    int32_t s_fixed, int32_t t_fixed, rdp_color *color)
+{
+    tmem_bilerp_footprint f;
+    if (!color || !tmem_fetch_bilerp_footprint_fixed5(
+            tmem, sample, s_fixed, t_fixed, &f)) {
+        uint32_t local_s, local_t;
+        return color && tmem_resolve_compiled_coord_fixed5(
+                   sample, s_fixed, t_fixed, &local_s, &local_t) &&
+               tmem_fetch_color_local(tmem, sample, local_s, local_t, color);
     }
-
-    return tmem_fetch_color_local(tmem, sample, local_s, local_t, color);
+    if (sample->mid_texel && f.frac_s == 16u && f.frac_t == 16u) {
+        *color = (rdp_color){
+            (uint8_t)(((uint32_t)f.c00.r + f.c10.r + f.c01.r + f.c11.r + 2u) >> 2),
+            (uint8_t)(((uint32_t)f.c00.g + f.c10.g + f.c01.g + f.c11.g + 2u) >> 2),
+            (uint8_t)(((uint32_t)f.c00.b + f.c10.b + f.c01.b + f.c11.b + 2u) >> 2),
+            (uint8_t)(((uint32_t)f.c00.a + f.c10.a + f.c01.a + f.c11.a + 2u) >> 2)
+        };
+    } else if ((uint32_t)f.frac_s + f.frac_t >= 32u) {
+        *color = bilerp_3tap_color(f.c11, f.c10, f.c01,
+                                  32u - f.frac_t, 32u - f.frac_s);
+    } else {
+        *color = bilerp_3tap_color(f.c00, f.c10, f.c01,
+                                  f.frac_s, f.frac_t);
+    }
+    return true;
 }
 
 static inline bool tmem_sample_color_fixed5_raw(const tmem_state *tmem, const rdp_texture_sample_state *sample, int32_t s_fixed, int32_t t_fixed, rdp_color *color)
@@ -1298,6 +1313,86 @@ static inline bool tmem_sample_color_fixed5_raw(const tmem_state *tmem, const rd
     uint32_t local_s, local_t;
     if (!tmem_resolve_texel_coord_fixed5(tmem, sample, s_fixed, t_fixed, &local_s, &local_t)) return false;
     return tmem_fetch_color_local(tmem, sample, local_s, local_t, color);
+}
+
+static inline int32_t tmem_sign_extend_9(uint32_t value)
+{
+    value &= 0x1ffu;
+    return (int32_t)((value ^ 0x100u) - 0x100u);
+}
+
+static inline uint8_t tmem_color_component(const rdp_color *color,
+                                           uint32_t component)
+{
+    return component == 0u ? color->r : component == 1u ? color->g :
+           component == 2u ? color->b : color->a;
+}
+
+/* convert_one is a reduction mode for the shared bilerp footprint: cycle-0
+ * RGB replaces the ordinary S/T weights, so the two samples form one coupled
+ * texture-pipeline operation rather than two independent sampler calls. */
+static inline bool tmem_sample_color_cycle1_fixed5(
+    const tmem_state *tmem, const rdp_texture_sample_state *sample,
+    int32_t s_fixed, int32_t t_fixed, const rdp_color *previous,
+    uint16_t out[4])
+{
+    if (!out || !previous) return false;
+    if (!sample->convert_one) {
+        rdp_color color;
+        if (!tmem_sample_color_fixed5_raw(tmem, sample, s_fixed, t_fixed, &color))
+            return false;
+        out[0] = color.r; out[1] = color.g;
+        out[2] = color.b; out[3] = color.a;
+        return true;
+    }
+
+    const int32_t pr = tmem_sign_extend_9(previous->r);
+    const int32_t pg = tmem_sign_extend_9(previous->g);
+    const int32_t pb = tmem_sign_extend_9(previous->b);
+    if (!sample->bilerp) {
+        out[0] = (uint16_t)(pb + ((sample->convert_k0_tf * pg + 0x80) >> 8)) & 0x1ffu;
+        out[1] = (uint16_t)(pb + ((sample->convert_k1_tf * pr +
+                                   sample->convert_k2_tf * pg + 0x80) >> 8)) & 0x1ffu;
+        out[2] = (uint16_t)(pb + ((sample->convert_k3_tf * pr + 0x80) >> 8)) & 0x1ffu;
+        out[3] = (uint16_t)pb & 0x1ffu;
+        return true;
+    }
+
+    /* With no quad footprint the dynamic factors have no differences to
+     * weight; every component is the cycle-0 blue value. */
+    if (!sample->sample_quad) {
+        for (uint32_t component = 0; component < 4u; component++)
+            out[component] = (uint16_t)pb & 0x1ffu;
+        return true;
+    }
+
+    tmem_bilerp_footprint f;
+    if (!tmem_fetch_bilerp_footprint_fixed5(
+            tmem, sample, s_fixed, t_fixed, &f))
+        return false;
+    const bool center = sample->mid_texel &&
+                        f.frac_s == 16u && f.frac_t == 16u;
+    const bool upper = (uint32_t)f.frac_s + f.frac_t >= 32u;
+    for (uint32_t component = 0; component < 4u; component++) {
+        const int32_t c00 = tmem_color_component(&f.c00, component);
+        const int32_t c10 = tmem_color_component(&f.c10, component);
+        const int32_t c01 = tmem_color_component(&f.c01, component);
+        const int32_t c11 = tmem_color_component(&f.c11, component);
+        int32_t reduced;
+        if (center) {
+            reduced = pr * (c01 - c11) + pg * (c10 - c11) +
+                      ((c00 - c11) << 6);
+        } else {
+            const int32_t base = upper ? c11 : c00;
+            const int32_t weight_s = upper ? pg : pr;
+            const int32_t weight_t = upper ? pr : pg;
+            reduced = weight_s * (c10 - base) +
+                      weight_t * (c01 - base);
+        }
+        const int32_t value = pb + ((reduced + 0x80) >> 8);
+        out[component] = (uint16_t)value & 0x1ffu;
+    }
+    return true;
 }
 
 static inline bool tmem_sample_color_fixed5(const tmem_state *tmem, const rdp_texture_sample_state *sample, int32_t s_fixed, int32_t t_fixed, rdp_color *color)

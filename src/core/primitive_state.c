@@ -245,6 +245,8 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
     if (primitive->color.two_cycle && primitive->color.needs_texel1)
         pipeline_compile_texture(&primitive->texture_cycle1, registers, tmem,
                                  (tile_index + 1u) & 7u, true);
+    if (primitive->texture_cycle1.convert_one && primitive->color.needs_texel1)
+        primitive->color.needs_texel0 = true;
     primitive->color.convert_k4 = registers->convert_k4;
     primitive->color.convert_k5 = registers->convert_k5;
     primitive->color.primitive_counter = registers->primitive_counter;

@@ -209,6 +209,13 @@ static void store_texel(uint16_t destination[4][RDP_TEXEL_LANES],
     destination[3][lane] = texel.a;
 }
 
+static inline void store_texel_wide(uint16_t destination[4][RDP_TEXEL_LANES],
+                                    uint32_t lane, const uint16_t color[4])
+{
+    for (uint32_t component = 0; component < 4u; component++)
+        destination[component][lane] = color[component];
+}
+
 /*
  * A texture fetch cannot fail on hardware: TMEM is 4 KiB and every address
  * wraps inside it, so a degenerate tile descriptor still yields some texel.
@@ -318,6 +325,7 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
             uint16_t ok1_mask = 0;
             const bool sample_texel1 = needs_separate_texel1(primitive, false);
             const bool texel1_batched = sample_texel1 &&
+                !primitive->texture_cycle1.convert_one &&
                 sampler_batchable_compact(&primitive->texture_cycle1);
             if (texel1_batched)
                 ok1_mask = sampler_fast_sample_compact_packet(
@@ -327,20 +335,24 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
                 const uint16_t bit = (uint16_t)(1u << lane);
                 if (!(sample_mask & bit)) continue;
                 const bool active = (block->active_mask & bit) != 0u;
-                rdp_color texel1;
+                uint16_t texel1[4];
                 bool ok1 = true;
                 if (sample_texel1 && active) {
-                    if (texel1_batched) ok1 = (ok1_mask & bit) != 0u;
-                    else ok1 = tmem_sample_color_fixed5(tmem,
+                    if (texel1_batched) {
+                        ok1 = (ok1_mask & bit) != 0u;
+                        if (ok1) {
+                            texel1[0] = texels1[lane].r; texel1[1] = texels1[lane].g;
+                            texel1[2] = texels1[lane].b; texel1[3] = texels1[lane].a;
+                        }
+                    } else ok1 = tmem_sample_color_cycle1_fixed5(tmem,
                         &primitive->texture_cycle1, block->sample_s[lane],
-                        block->sample_t[lane], &texel1);
-                    if (ok1 && texel1_batched) texel1 = texels1[lane];
+                        block->sample_t[lane], &texels[lane], texel1);
                 }
                 if ((ok & bit) && ok1) {
                     store_texel(block->texel0, lane, texels[lane]);
                     if (!active) continue;
                     if (sample_texel1)
-                        store_texel(block->texel1, lane, texel1);
+                        store_texel_wide(block->texel1, lane, texel1);
                     else
                         store_texel(block->texel1, lane, texels[lane]);
                 } else {
@@ -378,21 +390,22 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
                 texture1 = &primitive->lod_textures_cycle1[lod.tile1];
             }
         }
-        rdp_color texel0, texel1;
+        rdp_color texel0;
+        uint16_t texel1[4];
         const bool ok0 = !color->needs_texel0 ||
             sample_compiled_texture(tmem, texture0, s, t, &texel0, sampler);
         const bool ok1 = !sample_texel1 || !active ||
-            tmem_sample_color_fixed5(tmem, texture1, s, t, &texel1);
+            tmem_sample_color_cycle1_fixed5(tmem, texture1, s, t, &texel0, texel1);
         if (ok0 && ok1) {
             if (color->needs_texel0) store_texel(block->texel0, lane, texel0);
             /* A successor-only lane exists solely to give its predecessor a
              * tile-0 sample to read; nothing consumes its texel1. */
             if (!active) continue;
-            if (sample_texel1) store_texel(block->texel1, lane, texel1);
+            if (sample_texel1) store_texel_wide(block->texel1, lane, texel1);
             if (!sample_texel1 && color->needs_texel0)
                 store_texel(block->texel1, lane, texel0);
             if (!color->needs_texel0 && sample_texel1)
-                store_texel(block->texel0, lane, texel1);
+                store_texel_wide(block->texel0, lane, texel1);
         } else {
             store_unsampled_texels(block, lane, color);
         }
@@ -1072,6 +1085,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                     const bool sample_texel1 =
                         needs_separate_texel1(primitive, false);
                     const bool texel1_batched = sample_texel1 &&
+                        !primitive->texture_cycle1.convert_one &&
                         sampler_batchable_compact(&primitive->texture_cycle1);
                     if (texel1_batched)
                         ok1_mask = sampler_fast_sample_compact_packet(
@@ -1085,23 +1099,27 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                             continue;
                         }
                         const bool live = (live_mask & bit) != 0u;
-                        rdp_color texel1;
+                        uint16_t texel1[4];
                         if (sample_texel1 && live) {
                             bool ok1;
-                            if (texel1_batched) ok1 = (ok1_mask & bit) != 0u;
-                            else ok1 = tmem_sample_color_fixed5(primitive->tmem,
+                            if (texel1_batched) {
+                                ok1 = (ok1_mask & bit) != 0u;
+                                if (ok1) {
+                                    texel1[0] = texels1[lane].r; texel1[1] = texels1[lane].g;
+                                    texel1[2] = texels1[lane].b; texel1[3] = texels1[lane].a;
+                                }
+                            } else ok1 = tmem_sample_color_cycle1_fixed5(primitive->tmem,
                                 &primitive->texture_cycle1, s_arr[lane], t_arr[lane],
-                                &texel1);
+                                &texels[lane], texel1);
                             if (!ok1) {
                                 store_unsampled_texels(&packet, lane, color);
                                 continue;
                             }
-                            if (texel1_batched) texel1 = texels1[lane];
                         }
                         store_texel(packet.texel0, lane, texels[lane]);
                         if (!live) continue;
                         if (sample_texel1)
-                            store_texel(packet.texel1, lane, texel1);
+                            store_texel_wide(packet.texel1, lane, texel1);
                         else
                             store_texel(packet.texel1, lane, texels[lane]);
                     }
@@ -1122,13 +1140,14 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                 const int32_t t = rectangle_sample_coord(work->t_fixed,
                     work->dtdx_fixed, offset + lane, work->texture_coord_shift,
                     work->texture_step_shift);
-                rdp_color texel0, texel1;
+                rdp_color texel0;
+                uint16_t texel1[4];
                 const bool ok0 = !color->needs_texel0 ||
                     sample_compiled_texture(primitive->tmem,
                                              &primitive->texture, s, t, &texel0, sampler);
                 const bool ok1 = !sample_texel1 || !live ||
-                    tmem_sample_color_fixed5(primitive->tmem, &primitive->texture_cycle1,
-                                             s, t, &texel1);
+                    tmem_sample_color_cycle1_fixed5(primitive->tmem,
+                        &primitive->texture_cycle1, s, t, &texel0, texel1);
                 if (!ok0 || !ok1) {
                     store_unsampled_texels(&packet, lane, color);
                     continue;
@@ -1137,11 +1156,11 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                 /* A successor-only lane exists solely to give its predecessor a
                  * tile-0 sample to read; nothing consumes its texel1. */
                 if (!live) continue;
-                if (sample_texel1) store_texel(packet.texel1, lane, texel1);
+                if (sample_texel1) store_texel_wide(packet.texel1, lane, texel1);
                 if (!sample_texel1 && color->needs_texel0)
                     store_texel(packet.texel1, lane, texel0);
                 if (!color->needs_texel0 && sample_texel1)
-                    store_texel(packet.texel0, lane, texel1);
+                    store_texel_wide(packet.texel0, lane, texel1);
             }
             }
         }
