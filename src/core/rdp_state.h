@@ -269,7 +269,8 @@ typedef enum rdp_sampler_class {
     RDP_SAMPLER_CI4_TLUT_BILERP,
     RDP_SAMPLER_CI8_TLUT_BILERP,
     RDP_SAMPLER_I8_BILERP,
-    RDP_SAMPLER_IA8_BILERP
+    RDP_SAMPLER_IA8_BILERP,
+    RDP_SAMPLER_CI4_TLUT_POINT
 } rdp_sampler_class;
 
 /* Texture-state operation selected once when the primitive is compiled. */
@@ -285,7 +286,9 @@ typedef enum rdp_sampler_operation {
     RDP_SAMPLER_OP_I4_BILERP_MASK_WRAP,
     RDP_SAMPLER_OP_I8_BILERP_MASK_WRAP,
     RDP_SAMPLER_OP_IA8_BILERP_MASK_WRAP,
-    RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP
+    RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP,
+    RDP_SAMPLER_OP_CI4_TLUT_BILERP_MASK_WRAP,
+    RDP_SAMPLER_OP_CI4_TLUT_POINT
 } rdp_sampler_operation;
 
 typedef struct rdp_texture_sample_state {

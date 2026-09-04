@@ -28,6 +28,9 @@ void sampler_fast_compile(rdp_texture_sample_state *sample)
     case RDP_SAMPLER_IA8_BILERP:
         sample->sampler_operation = RDP_SAMPLER_OP_IA8_BILERP;
         break;
+    case RDP_SAMPLER_CI4_TLUT_POINT:
+        sample->sampler_operation = RDP_SAMPLER_OP_CI4_TLUT_POINT;
+        break;
     default:
         sample->sampler_operation = RDP_SAMPLER_OP_GENERIC;
         break;
@@ -52,6 +55,8 @@ void sampler_fast_compile(rdp_texture_sample_state *sample)
         sample->sampler_operation = RDP_SAMPLER_OP_I8_BILERP_MASK_WRAP;
     else if (sample->sampler_class == RDP_SAMPLER_IA8_BILERP)
         sample->sampler_operation = RDP_SAMPLER_OP_IA8_BILERP_MASK_WRAP;
+    else if (sample->sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP)
+        sample->sampler_operation = RDP_SAMPLER_OP_CI4_TLUT_BILERP_MASK_WRAP;
 }
 
 /* RGBA16 mask-wrap counterpart to the compact packet kernel below. Both axes
@@ -139,6 +144,65 @@ uint16_t sampler_fast_sample_rgba16_packet(
                                             lanes, count, out);
 }
 
+uint16_t sampler_fast_sample_ci4_tlut_point_packet(
+    const tmem_state *tmem,
+    const rdp_texture_sample_state *sample,
+    const int32_t *s_fixed,
+    const int32_t *t_fixed,
+    uint16_t lanes,
+    uint32_t count,
+    rdp_color *out)
+{
+    if (!tmem || !sample || !s_fixed || !t_fixed || !out ||
+        sample->tile_index >= 8u || !sample->width || !sample->height)
+        return 0u;
+
+    const rdp_tile *tile = &sample->tile;
+    const uint8_t shift_s = tile->shift_s;
+    const uint8_t shift_t = tile->shift_t;
+    const int32_t origin_s = (int32_t)tile->sl << 3;
+    const int32_t origin_t = (int32_t)tile->tl << 3;
+    const int32_t hi_s = sample->bounds.sh >= sample->bounds.sl
+        ? (int32_t)(sample->bounds.sh - sample->bounds.sl) : 0;
+    const int32_t hi_t = sample->bounds.th >= sample->bounds.tl
+        ? (int32_t)(sample->bounds.th - sample->bounds.tl) : 0;
+    const bool clamp_s = tile->clamp_s != 0 || tile->mask_s == 0;
+    const bool clamp_t = tile->clamp_t != 0 || tile->mask_t == 0;
+    const bool mirror_s = tile->mirror_s != 0;
+    const bool mirror_t = tile->mirror_t != 0;
+    const uint32_t tmem_base = tile->tmem;
+    const uint32_t stride = sample->stride;
+    const uint8_t palette = tile->palette;
+    const bool tlut_ia = sample->tlut_ia;
+    uint16_t ok_mask = 0u;
+
+    for (uint32_t lane = 0; lane < count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(lanes & bit)) continue;
+        const int32_t shifted_s = shift_tile_coord_fixed5(s_fixed[lane], shift_s);
+        const int32_t shifted_t = shift_tile_coord_fixed5(t_fixed[lane], shift_t);
+        uint32_t local_s, local_t;
+        if (!resolve_tile_axis(
+                fixed5_floor_to_texel(shifted_s - origin_s), 0, hi_s,
+                sample->width, clamp_s, mirror_s, tile->mask_s, &local_s) ||
+            !resolve_tile_axis(
+                fixed5_floor_to_texel(shifted_t - origin_t), 0, hi_t,
+                sample->height, clamp_t, mirror_t, tile->mask_t, &local_t))
+            continue;
+
+        const uint32_t row_xor = (local_t & 1u) ? 4u : 0u;
+        const uint32_t logical = tmem_base + local_t * stride +
+            ((local_s >> 1) ^ row_xor);
+        const uint32_t byte = (logical & 0xfffu) ^ 3u;
+        if (!tmem_compact_decode_texel(
+                tmem, byte, (uint8_t)(local_s & 1u),
+                RDP_SAMPLER_CI4_TLUT_POINT, tlut_ia, palette, &out[lane]))
+            continue;
+        ok_mask |= bit;
+    }
+    return ok_mask;
+}
+
 /* The operation compiler guarantees that both extents cover their complete
  * masking periods. Coordinate resolution therefore reduces to an AND. */
 static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
@@ -160,7 +224,9 @@ static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
     const uint32_t mask_t = sample->wrap_mask_t;
     const uint32_t tmem_base = tile->tmem;
     const uint32_t stride = sample->stride;
-    const bool is_4bpp = sampler_class == RDP_SAMPLER_I4_BILERP;
+    const bool is_4bpp = tile->size == RDP_SIZE_4BPP;
+    const bool tlut_ia = sample->tlut_ia;
+    const uint8_t palette = tile->palette;
 
     uint16_t ok_mask = 0;
     for (uint32_t lane = 0; lane < count; lane++) {
@@ -191,7 +257,8 @@ static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
                 }                                                                 \
                 if (byte >= SR_TMEM_SIZE ||                                       \
                     !tmem_compact_decode_texel(tmem, byte, subtexel,              \
-                        sampler_class, false, 0u, &(dst))) goto lane_fallback;    \
+                        sampler_class, tlut_ia, palette, &(dst)))                \
+                    goto lane_fallback;                                          \
             } while (0)
 
         rdp_color result;
@@ -226,7 +293,8 @@ static SR_ALWAYS_INLINE uint16_t sample_compact_mask_wrap_packet(
             }
             if (byte >= SR_TMEM_SIZE) continue;
             if (!tmem_compact_decode_texel(tmem, byte, subtexel,
-                                           sampler_class, false, 0u, &out[lane]))
+                                           sampler_class, tlut_ia, palette,
+                                           &out[lane]))
                 continue;
             ok_mask |= bit;
         }
@@ -261,6 +329,9 @@ uint16_t sampler_fast_sample_compact_packet(
     rdp_color *out)
 {
     switch (sample->sampler_operation) {
+    case RDP_SAMPLER_OP_CI4_TLUT_BILERP_MASK_WRAP:
+        return sample_compact_mask_wrap_packet(tmem, sample, s_fixed, t_fixed,
+            lanes, count, out, RDP_SAMPLER_CI4_TLUT_BILERP);
     case RDP_SAMPLER_OP_CI4_TLUT_BILERP:
         return sample_ci4_tlut_bilerp_packet(tmem, sample, s_fixed, t_fixed,
                                               lanes, count, out);

@@ -1077,7 +1077,8 @@ static inline bool tmem_compact_decode_texel(const tmem_state *tmem,
         *color = (rdp_color){ intensity, intensity, intensity, intensity };
         return true;
     }
-    if (sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP) {
+    if (sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP ||
+        sampler_class == RDP_SAMPLER_CI4_TLUT_POINT) {
         const uint8_t packed = tmem->bytes[byte];
         const uint32_t index = ((uint32_t)palette << 4) |
             (subtexel ? (packed & 0xfu) : (packed >> 4));

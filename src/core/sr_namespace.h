@@ -81,6 +81,7 @@
 #define rdp_combiner_make_passthrough SR_NS(rdp_combiner_make_passthrough)
 #define sampler_fast_compile SR_NS(sampler_fast_compile)
 #define sampler_fast_sample_rgba16_packet SR_NS(sampler_fast_sample_rgba16_packet)
+#define sampler_fast_sample_ci4_tlut_point_packet SR_NS(sampler_fast_sample_ci4_tlut_point_packet)
 #define sampler_fast_sample_compact_packet SR_NS(sampler_fast_sample_compact_packet)
 #define rdp_command_is_draw SR_NS(rdp_command_is_draw)
 #define rdp_command_name SR_NS(rdp_command_name)
