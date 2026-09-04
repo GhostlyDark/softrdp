@@ -25,6 +25,23 @@ void tmem_init(tmem_state *tmem)
     memset(tmem, 0, sizeof(*tmem));
 }
 
+/* LoadTile transfers complete 64-bit TMEM words. The source image size, not
+ * the tile's later sampling size, determines how many texels fill a word. */
+static uint32_t load_tile_padded_width(const rdp_command *cmd,
+                                       uint32_t image_size)
+{
+    const uint32_t sl = cmd->decoded.load.sl >> 2;
+    const uint32_t sh = cmd->decoded.load.sh >> 2;
+    const uint32_t width = sh - sl + 1u;
+
+    switch (image_size) {
+    case RDP_SIZE_8BPP:  return (width + 7u) & ~7u;
+    case RDP_SIZE_16BPP: return (width + 3u) & ~3u;
+    case RDP_SIZE_32BPP: return (width + 1u) & ~1u;
+    default:             return width;
+    }
+}
+
 static sr_result load_8bpp_tile(tmem_state *tmem, sr_memory *memory,
                                 const rdp_state *state, const rdp_tile *tile,
                                 const rdp_command *cmd)
@@ -35,7 +52,8 @@ static sr_result load_8bpp_tile(tmem_state *tmem, sr_memory *memory,
     const uint32_t th = cmd->decoded.load.th >> 2;
     if (sh < sl || th < tl) return SR_ERROR_INVALID_ARGUMENT;
 
-    const uint32_t width = sh - sl + 1u;
+    const uint32_t width = load_tile_padded_width(
+        cmd, state->texture_image.size);
     const uint32_t height = th - tl + 1u;
     const uint32_t stride = tile->line;
     for (uint32_t y = 0; y < height; y++) {
@@ -75,7 +93,8 @@ static sr_result load_16bpp_tile(tmem_state *tmem, sr_memory *memory, const rdp_
         return SR_ERROR_INVALID_ARGUMENT;
     }
 
-    const uint32_t width = sh - sl + 1u;
+    const uint32_t width = load_tile_padded_width(
+        cmd, state->texture_image.size);
     const uint32_t height = th - tl + 1u;
     const uint32_t stride = tile->line;
 
@@ -109,7 +128,8 @@ static sr_result load_yuv16_tile(tmem_state *tmem, sr_memory *memory,
     const uint32_t sh = cmd->decoded.load.sh >> 2;
     const uint32_t th = cmd->decoded.load.th >> 2;
     if (sh < sl || th < tl) return SR_ERROR_INVALID_ARGUMENT;
-    const uint32_t width = sh - sl + 1u;
+    const uint32_t width = load_tile_padded_width(
+        cmd, state->texture_image.size);
     const uint32_t height = th - tl + 1u;
     const uint32_t stride = tile->line;
 
@@ -239,7 +259,8 @@ static sr_result load_rgba32_tile(tmem_state *tmem, sr_memory *memory, const rdp
         return SR_ERROR_INVALID_ARGUMENT;
     }
 
-    const uint32_t width = sh - sl + 1u;
+    const uint32_t width = load_tile_padded_width(
+        cmd, state->texture_image.size);
     const uint32_t height = th - tl + 1u;
     const uint32_t stride = tile->line;
 
