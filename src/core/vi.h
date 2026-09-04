@@ -21,6 +21,13 @@ typedef struct vi_state {
     uint32_t y_scale;
 } vi_state;
 
+typedef enum vi_output_transform {
+    VI_OUTPUT_IDENTITY = 0,
+    VI_OUTPUT_GAMMA,
+    VI_OUTPUT_GAMMA_DITHER,
+    VI_OUTPUT_DITHER_ONLY
+} vi_output_transform;
+
 typedef enum vi_scanout_state {
     VI_SCANOUT_BLANK = 0,
     VI_SCANOUT_READY,
@@ -82,8 +89,8 @@ typedef struct vi_scanout_plan {
     uint32_t display_height;
     uint32_t aa_mode;
     bool serrate;
-    bool gamma_enable;
-    bool gamma_dither_enable;
+    vi_output_transform output_transform;
+    uint32_t dither_frame;
     bool divot_enable;
     bool dither_filter_enable;
     vi_x_sample x_samples[VI_MAX_OUTPUT_WIDTH];

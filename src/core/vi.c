@@ -17,6 +17,26 @@
 #define VI_AA_RESAMP_ONLY 2u
 #define VI_AA_REPLICATE 3u
 #define VI_V_SYNC_NTSC 525u
+
+
+static const uint8_t vi_gamma_flat[256] = {
+      0,  16,  22,  26,  32,  34,  38,  42,  44,  48,  50,  52,  54,  56,  58,  60,
+     64,  64,  66,  68,  70,  72,  74,  76,  78,  80,  80,  82,  84,  86,  86,  88,
+     90,  90,  92,  94,  96,  96,  98,  98, 100, 102, 102, 104, 106, 106, 108, 108,
+    110, 112, 112, 114, 114, 116, 116, 118, 118, 120, 120, 122, 122, 124, 124, 126,
+    128, 128, 128, 130, 130, 132, 132, 134, 134, 136, 136, 138, 138, 140, 140, 142,
+    142, 144, 144, 144, 146, 146, 148, 148, 150, 150, 150, 152, 152, 154, 154, 154,
+    156, 156, 158, 158, 160, 160, 160, 162, 162, 162, 164, 164, 166, 166, 166, 168,
+    168, 170, 170, 170, 172, 172, 172, 174, 174, 176, 176, 176, 178, 178, 178, 180,
+    180, 180, 182, 182, 182, 184, 184, 184, 186, 186, 186, 188, 188, 188, 190, 190,
+    192, 192, 192, 192, 194, 194, 194, 196, 196, 196, 198, 198, 198, 200, 200, 200,
+    202, 202, 202, 204, 204, 204, 206, 206, 206, 208, 208, 208, 208, 210, 210, 210,
+    212, 212, 212, 214, 214, 214, 214, 216, 216, 216, 218, 218, 218, 218, 220, 220,
+    220, 222, 222, 222, 224, 224, 224, 224, 226, 226, 226, 226, 228, 228, 228, 230,
+    230, 230, 230, 232, 232, 232, 234, 234, 234, 234, 236, 236, 236, 236, 238, 238,
+    238, 240, 240, 240, 240, 242, 242, 242, 242, 244, 244, 244, 244, 246, 246, 246,
+    246, 248, 248, 248, 248, 250, 250, 250, 250, 252, 252, 252, 252, 254, 254, 254,
+};
 #define VI_H_OFFSET_NTSC 108
 #define VI_H_OFFSET_PAL 128
 #define VI_V_OFFSET_NTSC 34
@@ -181,8 +201,12 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
     if (!plan->display_height) plan->display_height = plan->output_height;
     plan->aa_mode = (vi->control >> VI_CONTROL_AA_MODE_SHIFT) & 3u;
     plan->serrate = serrate;
-    plan->gamma_enable = (vi->control & VI_CONTROL_GAMMA) != 0;
-    plan->gamma_dither_enable = (vi->control & VI_CONTROL_GAMMA_DITHER) != 0;
+    const bool gamma = (vi->control & VI_CONTROL_GAMMA) != 0;
+    const bool gamma_dither = SOFTRDP_VI_GAMMA_DITHER &&
+        (vi->control & VI_CONTROL_GAMMA_DITHER) != 0;
+    plan->output_transform = gamma
+        ? (gamma_dither ? VI_OUTPUT_GAMMA_DITHER : VI_OUTPUT_GAMMA)
+        : (gamma_dither ? VI_OUTPUT_DITHER_ONLY : VI_OUTPUT_IDENTITY);
     plan->divot_enable = (vi->control & VI_CONTROL_DIVOT) != 0;
     plan->dither_filter_enable = (vi->control & VI_CONTROL_DITHER_FILTER) != 0;
 
@@ -483,11 +507,78 @@ static inline sr_rgba8 lerp_color(sr_rgba8 a, sr_rgba8 b, uint32_t fraction)
     return result;
 }
 
+#if SOFTRDP_VI_GAMMA_DITHER
+static inline uint16_t vi_pixel_noise(uint32_t x, uint32_t y, uint32_t frame)
+{
+    const uint32_t prime = 1103515245u;
+    uint32_t a = x, b = y, c = frame;
+    for (uint32_t round = 0; round < 3u; round++) {
+        const uint32_t na = ((a >> 8) ^ b) * prime;
+        const uint32_t nb = ((b >> 8) ^ c) * prime;
+        const uint32_t nc = ((c >> 8) ^ a) * prime;
+        a = na; b = nb; c = nc;
+    }
+    return (uint16_t)(a >> 16);
+}
+#endif
+
+static inline sr_rgba8 vi_transform_gamma(sr_rgba8 color)
+{
+    color.r = vi_gamma_flat[color.r];
+    color.g = vi_gamma_flat[color.g];
+    color.b = vi_gamma_flat[color.b];
+    return color;
+}
+
+#if SOFTRDP_VI_GAMMA_DITHER
+static uint32_t vi_isqrt(uint32_t value)
+{
+    uint32_t low = 0u;
+    uint32_t high = 128u;
+    while (low + 1u < high) {
+        const uint32_t middle = low + ((high - low) >> 1);
+        if (middle * middle <= value)
+            low = middle;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+static inline sr_rgba8 vi_transform_gamma_dither(sr_rgba8 color, uint16_t noise)
+{
+    color.r = (uint8_t)(2u * vi_isqrt(((uint32_t)color.r << 6) +
+                                      (noise & 0x3fu)));
+    color.g = (uint8_t)(2u * vi_isqrt(((uint32_t)color.g << 6) +
+                                      ((noise >> 6) & 0x3fu)));
+    color.b = (uint8_t)(2u * vi_isqrt(((uint32_t)color.b << 6) +
+                                      (((noise >> 9) & 0x38u) | (noise & 7u))));
+    return color;
+}
+
+static inline sr_rgba8 vi_transform_dither(sr_rgba8 color, uint16_t noise)
+{
+    const uint32_t r = (uint32_t)color.r + (noise & 1u);
+    const uint32_t g = (uint32_t)color.g + ((noise >> 1) & 1u);
+    const uint32_t b = (uint32_t)color.b + ((noise >> 2) & 1u);
+    color.r = (uint8_t)(r > 255u ? 255u : r);
+    color.g = (uint8_t)(g > 255u ? 255u : g);
+    color.b = (uint8_t)(b > 255u ? 255u : b);
+    return color;
+}
+#endif
+
+static sr_result vi_execute_filtered(const vi_scanout_plan *plan,
+                                     const sr_memory *memory,
+                                     sr_framebuffer *out);
+
 sr_result vi_execute_scanout(const vi_scanout_plan *plan,
                              const sr_memory *memory,
                              sr_framebuffer *out)
 {
     if (!plan || !memory || !out) return SR_ERROR_INVALID_ARGUMENT;
+    if (plan->output_transform != VI_OUTPUT_IDENTITY)
+        return vi_execute_filtered(plan, memory, out);
     out->valid = false;
     if (plan->state != VI_SCANOUT_READY) {
         out->width = plan->scanout_width;
@@ -566,6 +657,169 @@ sr_result vi_execute_scanout(const vi_scanout_plan *plan,
             destination[x] = color;
         }
     }
+    out->width = width;
+    out->height = height;
+    out->stride_pixels = stride;
+    out->valid = true;
+    return SR_OK;
+}
+
+typedef void (*vi_filtered_row_fn)(const vi_scanout_plan *plan,
+                                   const sr_rgba8 *restrict row0,
+                                   const sr_rgba8 *restrict row1,
+                                   uint32_t y_fraction, uint32_t source_width,
+                                   uint32_t y, uint32_t begin, uint32_t end,
+                                   sr_rgba8 *restrict destination);
+
+#define VI_APPLY_GAMMA(color, x, y, plan) \
+    vi_transform_gamma(color)
+#if SOFTRDP_VI_GAMMA_DITHER
+#define VI_APPLY_GAMMA_DITHER(color, x, y, plan) \
+    vi_transform_gamma_dither(color, vi_pixel_noise((x), (y), (plan)->dither_frame))
+#define VI_APPLY_DITHER(color, x, y, plan) \
+    vi_transform_dither(color, vi_pixel_noise((x), (y), (plan)->dither_frame))
+#endif
+
+#define VI_DEFINE_POINT_ROW(name, apply)                                      \
+static void name(const vi_scanout_plan *plan,                                 \
+                 const sr_rgba8 *restrict row0,                               \
+                 const sr_rgba8 *restrict row1, uint32_t y_fraction,          \
+                 uint32_t source_width, uint32_t y, uint32_t begin,           \
+                 uint32_t end, sr_rgba8 *restrict destination)                \
+{                                                                             \
+    (void)row1; (void)y_fraction; (void)y;                                     \
+    for (uint32_t x = begin; x < end; x++) {                                  \
+        const uint32_t at = (plan->sample_x_start +                           \
+                             x * plan->sample_x_add) >> 10;                   \
+        sr_rgba8 color = row0[at < source_width ? at : source_width - 1u];    \
+        destination[x] = apply(color, x, y, plan);                            \
+    }                                                                         \
+}
+
+#define VI_DEFINE_INTERP_ROW(name, apply)                                     \
+static void name(const vi_scanout_plan *plan,                                 \
+                 const sr_rgba8 *restrict row0,                               \
+                 const sr_rgba8 *restrict row1, uint32_t y_fraction,          \
+                 uint32_t source_width, uint32_t y, uint32_t begin,           \
+                 uint32_t end, sr_rgba8 *restrict destination)                \
+{                                                                             \
+    (void)y;                                                                  \
+    for (uint32_t x = begin; x < end; x++) {                                  \
+        const uint32_t coordinate = plan->sample_x_start +                    \
+                                    x * plan->sample_x_add;                   \
+        const uint32_t fraction = (coordinate >> 5) & 31u;                    \
+        uint32_t at = coordinate >> 10;                                       \
+        if (at >= source_width) at = source_width - 1u;                       \
+        const uint32_t next = at + 1u < source_width ? at + 1u : at;          \
+        sr_rgba8 color = fraction ? lerp_color(row0[at], row0[next], fraction)\
+                                  : row0[at];                                 \
+        if (row1) {                                                            \
+            const sr_rgba8 lower = fraction                                  \
+                ? lerp_color(row1[at], row1[next], fraction) : row1[at];      \
+            color = lerp_color(color, lower, y_fraction);                     \
+        }                                                                     \
+        destination[x] = apply(color, x, y, plan);                            \
+    }                                                                         \
+}
+
+VI_DEFINE_POINT_ROW(vi_point_gamma, VI_APPLY_GAMMA)
+#if SOFTRDP_VI_GAMMA_DITHER
+VI_DEFINE_POINT_ROW(vi_point_gamma_dither, VI_APPLY_GAMMA_DITHER)
+VI_DEFINE_POINT_ROW(vi_point_dither, VI_APPLY_DITHER)
+#endif
+VI_DEFINE_INTERP_ROW(vi_interp_gamma, VI_APPLY_GAMMA)
+#if SOFTRDP_VI_GAMMA_DITHER
+VI_DEFINE_INTERP_ROW(vi_interp_gamma_dither, VI_APPLY_GAMMA_DITHER)
+VI_DEFINE_INTERP_ROW(vi_interp_dither, VI_APPLY_DITHER)
+#endif
+
+#undef VI_DEFINE_POINT_ROW
+#undef VI_DEFINE_INTERP_ROW
+#undef VI_APPLY_GAMMA
+#if SOFTRDP_VI_GAMMA_DITHER
+#undef VI_APPLY_GAMMA_DITHER
+#undef VI_APPLY_DITHER
+#endif
+
+static vi_filtered_row_fn vi_select_filtered_row(vi_output_transform transform,
+                                                  bool interpolate)
+{
+    if (interpolate) {
+        if (transform == VI_OUTPUT_GAMMA) return vi_interp_gamma;
+#if SOFTRDP_VI_GAMMA_DITHER
+        if (transform == VI_OUTPUT_GAMMA_DITHER) return vi_interp_gamma_dither;
+        return vi_interp_dither;
+#else
+        return vi_interp_gamma;
+#endif
+    }
+    if (transform == VI_OUTPUT_GAMMA) return vi_point_gamma;
+#if SOFTRDP_VI_GAMMA_DITHER
+    if (transform == VI_OUTPUT_GAMMA_DITHER) return vi_point_gamma_dither;
+    return vi_point_dither;
+#else
+    return vi_point_gamma;
+#endif
+}
+
+static __attribute__((noinline)) sr_result vi_execute_filtered(
+                                     const vi_scanout_plan *plan,
+                                     const sr_memory *memory,
+                                     sr_framebuffer *out)
+{
+    if (!plan || !memory || !out) return SR_ERROR_INVALID_ARGUMENT;
+    out->valid = false;
+    if (plan->state != VI_SCANOUT_READY) {
+        out->width = plan->scanout_width;
+        out->height = plan->scanout_height;
+        return SR_OK;
+    }
+    const uint32_t width = out->width ? out->width : plan->scanout_width;
+    const uint32_t height = out->height ? out->height : plan->scanout_height;
+    const uint32_t stride = out->stride_pixels ? out->stride_pixels : width;
+    if (!out->pixels || width != plan->scanout_width ||
+        height != plan->scanout_height || stride < width)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    if (plan->bytes_per_pixel == 2u && !vi_rgba5551_table_ready)
+        vi_build_rgba5551_table();
+
+    vi_row_cache cache;
+    memset(&cache, 0, sizeof(cache));
+    const bool interpolate = plan->aa_mode != VI_AA_REPLICATE;
+    const vi_filtered_row_fn write_row =
+        vi_select_filtered_row(plan->output_transform, interpolate);
+    const uint32_t scaled_source_width =
+        plan->source_width * (uint32_t)SOFTRDP_SCALE;
+    const sr_rgba8 border = {0, 0, 0, 0};
+    const uint32_t band_begin =
+        plan->active_x_begin * (uint32_t)SOFTRDP_SCALE;
+    const uint32_t band_end =
+        plan->active_x_end * (uint32_t)SOFTRDP_SCALE;
+    const uint32_t active_begin = band_begin < width ? band_begin : width;
+    const uint32_t active_end = band_end < width ? band_end : width;
+
+    for (uint32_t y = 0; y < height; y++) {
+        const uint32_t y_coordinate =
+            plan->sample_y_start + y * plan->sample_y_add;
+        const uint32_t scaled_row = y_coordinate >> 10;
+        const uint32_t y_fraction = (y_coordinate >> 5) & 31u;
+        const uint32_t next_scaled_row = scaled_row + 1u;
+        const sr_rgba8 *restrict row0 = get_cached_row(&cache, plan, memory,
+            scaled_row / (uint32_t)SOFTRDP_SCALE,
+            scaled_row % (uint32_t)SOFTRDP_SCALE);
+        const sr_rgba8 *restrict row1 = (interpolate && y_fraction)
+            ? get_cached_row(&cache, plan, memory,
+                next_scaled_row / (uint32_t)SOFTRDP_SCALE,
+                next_scaled_row % (uint32_t)SOFTRDP_SCALE)
+            : NULL;
+        sr_rgba8 *restrict destination = out->pixels + y * stride;
+        for (uint32_t x = 0; x < active_begin; x++) destination[x] = border;
+        for (uint32_t x = active_end; x < width; x++) destination[x] = border;
+        write_row(plan, row0, row1, y_fraction, scaled_source_width, y,
+                  active_begin, active_end, destination);
+    }
+
     out->width = width;
     out->height = height;
     out->stride_pixels = stride;

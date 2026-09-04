@@ -62,6 +62,9 @@ struct sr_context {
     uint32_t cmd_words_loaded;
     uint32_t cmd_current_address;
     uint8_t cmd_id;
+    /* Kept at the tail so adding VI temporal state does not perturb the hot
+     * renderer-state layout. Captured into vi_plan at frame preparation. */
+    uint32_t vi_frame_count;
 };
 
 #define SR_STATE_SNAPSHOT_MAGIC 0x31535253u /* "SRS1" */
@@ -862,12 +865,14 @@ sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out)
     if (!ctx->vi_plan_prepared) {
         vi_latch_registers(&ctx->vi, &ctx->host);
         vi_build_scanout_plan(&ctx->vi, &ctx->memory, &ctx->vi_plan);
+        ctx->vi_plan.dither_frame = ctx->vi_frame_count;
         note_scanout(ctx);
         import_scanout_range(ctx);
     }
     ctx->vi_plan_prepared = false;
 
     sr_result result = vi_execute_scanout(&ctx->vi_plan, &ctx->memory, out);
+    ctx->vi_frame_count++;
 
     return result;
 }
@@ -877,6 +882,7 @@ sr_result sr_get_vi_frame_info(sr_context *ctx, sr_vi_frame_info *info)
     if (!ctx || !info) return SR_ERROR_INVALID_ARGUMENT;
     vi_latch_registers(&ctx->vi, &ctx->host);
     vi_build_scanout_plan(&ctx->vi, &ctx->memory, &ctx->vi_plan);
+    ctx->vi_plan.dither_frame = ctx->vi_frame_count;
     note_scanout(ctx);
     import_scanout_range(ctx);
     ctx->vi_plan_prepared = true;
