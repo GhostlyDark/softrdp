@@ -101,6 +101,7 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
     int32_t h_end = (int32_t)(vi->h_start & 0x3ffu);
     int32_t v_start = (int32_t)((vi->v_start >> 16) & 0x3ffu);
     int32_t v_end = (int32_t)(vi->v_start & 0x3ffu);
+    const int32_t v_start_raw = v_start;
     const bool pal = (vi->v_sync & 0x3ffu) > VI_V_SYNC_NTSC + 25u;
     const int32_t h_offset = pal ? VI_H_OFFSET_PAL : VI_H_OFFSET_NTSC;
     const int32_t v_offset = pal ? VI_V_OFFSET_PAL : VI_V_OFFSET_NTSC;
@@ -117,7 +118,7 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
      * later (max_x < VI_MAX_SOURCE_WIDTH) and validated by the memory check. */
     if (origin == 0 || source_stride == 0 ||
         x_add == 0 || y_add == 0 ||
-        h_end <= h_start || v_end <= v_start) {
+        h_end <= h_start || v_end == v_start) {
         plan->state = VI_SCANOUT_HOLD;
         return;
     }
@@ -144,12 +145,13 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
      * The field's half-line origin offset is dropped so each output line maps
      * cleanly onto one source line. */
     const bool serrate = (vi->control & VI_CONTROL_SERRATE) != 0;
+    const bool wrapped_v_window = v_end < v_start;
     const uint32_t effective_y_add = serrate ? (y_add >> 1) : y_add;
     /* The one-line offset that interleaves the two interlaced fields alternates
      * in the low bit of V_START every frame. For a stable deinterlaced image we
      * drop it (and the field's half-line source origin), so both fields produce
      * identical geometry and the picture no longer jumps by a line each frame. */
-    if (serrate) {
+    if (serrate && !wrapped_v_window) {
         v_start &= ~1;
         /* The two interlaced fields are offset by half a field step. Nudge one
          * field's sampling origin by half the source step (y_add/2) so both
@@ -162,14 +164,22 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
         const uint32_t parity = (vi->current & 1u) ^ (uint32_t)vi_field_parity_invert;
         y_start = parity ? 0u : (y_add >> 1);
     }
-    const int32_t field_height = (v_end - v_start) >> 1;
-    int32_t output_height = serrate ? (field_height << 1) : field_height;
+    const int32_t canvas_height = pal ? 288 : 240;
     v_start = (v_start - v_offset) / 2;
     if (v_start < 0) {
         y_start += effective_y_add * (uint32_t)(-v_start);
         v_start = 0;
     }
-    if (output_height > (int32_t)VI_MAX_OUTPUT_HEIGHT - v_start)
+    /* V_END below V_START wraps at the end of the video region. Some titles,
+     * notably Perfect Dark's startup screen, use this instead of an empty
+     * window. Only the visible tail belongs to the current scanout. */
+    const int32_t field_height = wrapped_v_window
+        ? canvas_height - v_start : (v_end - v_start_raw) / 2;
+    const int32_t field_scale = serrate ? 2 : 1;
+    int32_t output_height = wrapped_v_window
+        ? canvas_height * field_scale : field_height * field_scale;
+    if (!wrapped_v_window &&
+        output_height > (int32_t)VI_MAX_OUTPUT_HEIGHT - v_start)
         output_height = (int32_t)VI_MAX_OUTPUT_HEIGHT - v_start;
     if (output_width <= 0 || output_height <= 0) return;
 
@@ -192,6 +202,10 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
         ? plan->output_width - right_border : 0u;
     if (plan->active_x_end < plan->active_x_begin)
         plan->active_x_end = plan->active_x_begin;
+    plan->active_y_begin = wrapped_v_window
+        ? (uint32_t)(v_start * field_scale) : 0u;
+    plan->active_y_end = plan->active_y_begin +
+        (uint32_t)(field_height * field_scale);
     plan->display_width = plan->output_width;
     /* Progressive serrate output already contains both fields, so it must not be
      * line-doubled for display the way a single 240p field is. */
@@ -229,8 +243,9 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
             plan->x_samples[x].source_x > max_x)
             max_x = plan->x_samples[x].source_x;
     }
-    for (uint32_t y = 0; y < plan->output_height; y++) {
-        const uint32_t coordinate = y_start + y * effective_y_add;
+    for (uint32_t y = plan->active_y_begin; y < plan->active_y_end; y++) {
+        const uint32_t coordinate = y_start +
+            (y - plan->active_y_begin) * effective_y_add;
         plan->y_samples[y].source_y = (uint16_t)(coordinate >> 10);
         plan->y_samples[y].fraction = (uint8_t)((coordinate >> 5) & 31u);
         if (plan->y_samples[y].source_y > max_y) max_y = plan->y_samples[y].source_y;
@@ -594,13 +609,23 @@ static void vi_execute_identity_rows(const vi_scanout_job *job,
     const uint32_t band_end = plan->active_x_end * (uint32_t)SOFTRDP_SCALE;
     const uint32_t active_begin = band_begin < width ? band_begin : width;
     const uint32_t active_end = band_end < width ? band_end : width;
+    const uint32_t active_y_begin =
+        plan->active_y_begin * (uint32_t)SOFTRDP_SCALE;
+    const uint32_t active_y_end =
+        plan->active_y_end * (uint32_t)SOFTRDP_SCALE;
 
     const uint32_t scaled_source_width = source_width * (uint32_t)SOFTRDP_SCALE;
 
     for (uint32_t y = begin; y < end; y++) {
+        sr_rgba8 *restrict destination = job->pixels + y * stride;
+        if (y < active_y_begin || y >= active_y_end) {
+            for (uint32_t x = 0; x < width; x++) destination[x] = border;
+            continue;
+        }
         /* Walk the scaled grid: one step per output pixel, in source samples.
          * At scale 1 this reproduces y_samples exactly. */
-        const uint32_t y_coordinate = plan->sample_y_start + y * plan->sample_y_add;
+        const uint32_t y_coordinate = plan->sample_y_start +
+            (y - active_y_begin) * plan->sample_y_add;
         const uint32_t scaled_row = y_coordinate >> 10;
         const uint32_t y_fraction_scaled = (y_coordinate >> 5) & 31u;
         const uint32_t next_scaled_row = scaled_row + 1u;
@@ -610,8 +635,6 @@ static void vi_execute_identity_rows(const vi_scanout_job *job,
             get_cached_row(&cache, plan, memory,
                            next_scaled_row / (uint32_t)SOFTRDP_SCALE,
                            next_scaled_row % (uint32_t)SOFTRDP_SCALE) : NULL;
-        sr_rgba8 *restrict destination = job->pixels + y * stride;
-
         for (uint32_t x = 0; x < active_begin; x++) destination[x] = border;
         for (uint32_t x = active_end; x < width; x++) destination[x] = border;
 
@@ -767,10 +790,19 @@ static __attribute__((noinline)) void vi_execute_filtered_rows(
         plan->active_x_end * (uint32_t)SOFTRDP_SCALE;
     const uint32_t active_begin = band_begin < width ? band_begin : width;
     const uint32_t active_end = band_end < width ? band_end : width;
+    const uint32_t active_y_begin =
+        plan->active_y_begin * (uint32_t)SOFTRDP_SCALE;
+    const uint32_t active_y_end =
+        plan->active_y_end * (uint32_t)SOFTRDP_SCALE;
 
     for (uint32_t y = begin; y < end; y++) {
+        sr_rgba8 *restrict destination = job->pixels + y * stride;
+        if (y < active_y_begin || y >= active_y_end) {
+            for (uint32_t x = 0; x < width; x++) destination[x] = border;
+            continue;
+        }
         const uint32_t y_coordinate =
-            plan->sample_y_start + y * plan->sample_y_add;
+            plan->sample_y_start + (y - active_y_begin) * plan->sample_y_add;
         const uint32_t scaled_row = y_coordinate >> 10;
         const uint32_t y_fraction = (y_coordinate >> 5) & 31u;
         const uint32_t next_scaled_row = scaled_row + 1u;
@@ -782,7 +814,6 @@ static __attribute__((noinline)) void vi_execute_filtered_rows(
                 next_scaled_row / (uint32_t)SOFTRDP_SCALE,
                 next_scaled_row % (uint32_t)SOFTRDP_SCALE)
             : NULL;
-        sr_rgba8 *restrict destination = job->pixels + y * stride;
         for (uint32_t x = 0; x < active_begin; x++) destination[x] = border;
         for (uint32_t x = active_end; x < width; x++) destination[x] = border;
         write_row(plan, row0, row1, y_fraction, scaled_source_width, y,

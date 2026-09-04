@@ -85,6 +85,8 @@ typedef struct vi_scanout_plan {
      * left/right border where its filter window would read out of bounds. */
     uint32_t active_x_begin;
     uint32_t active_x_end;
+    uint32_t active_y_begin;
+    uint32_t active_y_end;
     uint32_t display_width;
     uint32_t display_height;
     uint32_t aa_mode;
