@@ -2,6 +2,7 @@
 
 #include "pipeline.h"
 #include "rdp_memory.h"
+#include "sr_threads.h"
 
 #include <string.h>
 
@@ -568,32 +569,19 @@ static inline sr_rgba8 vi_transform_dither(sr_rgba8 color, uint16_t noise)
 }
 #endif
 
-static sr_result vi_execute_filtered(const vi_scanout_plan *plan,
-                                     const sr_memory *memory,
-                                     sr_framebuffer *out);
+typedef struct vi_scanout_job {
+    const vi_scanout_plan *plan;
+    const sr_memory *memory;
+    sr_rgba8 *pixels;
+    uint32_t width, height, stride;
+} vi_scanout_job;
 
-sr_result vi_execute_scanout(const vi_scanout_plan *plan,
-                             const sr_memory *memory,
-                             sr_framebuffer *out)
+static void vi_execute_identity_rows(const vi_scanout_job *job,
+                                     uint32_t begin, uint32_t end)
 {
-    if (!plan || !memory || !out) return SR_ERROR_INVALID_ARGUMENT;
-    if (plan->output_transform != VI_OUTPUT_IDENTITY)
-        return vi_execute_filtered(plan, memory, out);
-    out->valid = false;
-    if (plan->state != VI_SCANOUT_READY) {
-        out->width = plan->scanout_width;
-        out->height = plan->scanout_height;
-        return SR_OK;
-    }
-    const uint32_t width = out->width ? out->width : plan->scanout_width;
-    const uint32_t height = out->height ? out->height : plan->scanout_height;
-    const uint32_t stride = out->stride_pixels ? out->stride_pixels : width;
-    if (!out->pixels || width != plan->scanout_width ||
-        height != plan->scanout_height || stride < width)
-        return SR_ERROR_INVALID_ARGUMENT;
-
-    if (plan->bytes_per_pixel == 2u && !vi_rgba5551_table_ready)
-        vi_build_rgba5551_table();
+    const vi_scanout_plan *plan = job->plan;
+    const sr_memory *memory = job->memory;
+    const uint32_t width = job->width, stride = job->stride;
 
     vi_row_cache cache;
     memset(&cache, 0, sizeof(cache));
@@ -609,7 +597,7 @@ sr_result vi_execute_scanout(const vi_scanout_plan *plan,
 
     const uint32_t scaled_source_width = source_width * (uint32_t)SOFTRDP_SCALE;
 
-    for (uint32_t y = 0; y < height; y++) {
+    for (uint32_t y = begin; y < end; y++) {
         /* Walk the scaled grid: one step per output pixel, in source samples.
          * At scale 1 this reproduces y_samples exactly. */
         const uint32_t y_coordinate = plan->sample_y_start + y * plan->sample_y_add;
@@ -622,7 +610,7 @@ sr_result vi_execute_scanout(const vi_scanout_plan *plan,
             get_cached_row(&cache, plan, memory,
                            next_scaled_row / (uint32_t)SOFTRDP_SCALE,
                            next_scaled_row % (uint32_t)SOFTRDP_SCALE) : NULL;
-        sr_rgba8 *restrict destination = out->pixels + y * stride;
+        sr_rgba8 *restrict destination = job->pixels + y * stride;
 
         for (uint32_t x = 0; x < active_begin; x++) destination[x] = border;
         for (uint32_t x = active_end; x < width; x++) destination[x] = border;
@@ -657,11 +645,6 @@ sr_result vi_execute_scanout(const vi_scanout_plan *plan,
             destination[x] = color;
         }
     }
-    out->width = width;
-    out->height = height;
-    out->stride_pixels = stride;
-    out->valid = true;
-    return SR_OK;
 }
 
 typedef void (*vi_filtered_row_fn)(const vi_scanout_plan *plan,
@@ -762,27 +745,13 @@ static vi_filtered_row_fn vi_select_filtered_row(vi_output_transform transform,
 #endif
 }
 
-static __attribute__((noinline)) sr_result vi_execute_filtered(
-                                     const vi_scanout_plan *plan,
-                                     const sr_memory *memory,
-                                     sr_framebuffer *out)
+static __attribute__((noinline)) void vi_execute_filtered_rows(
+                                     const vi_scanout_job *job,
+                                     uint32_t begin, uint32_t end)
 {
-    if (!plan || !memory || !out) return SR_ERROR_INVALID_ARGUMENT;
-    out->valid = false;
-    if (plan->state != VI_SCANOUT_READY) {
-        out->width = plan->scanout_width;
-        out->height = plan->scanout_height;
-        return SR_OK;
-    }
-    const uint32_t width = out->width ? out->width : plan->scanout_width;
-    const uint32_t height = out->height ? out->height : plan->scanout_height;
-    const uint32_t stride = out->stride_pixels ? out->stride_pixels : width;
-    if (!out->pixels || width != plan->scanout_width ||
-        height != plan->scanout_height || stride < width)
-        return SR_ERROR_INVALID_ARGUMENT;
-
-    if (plan->bytes_per_pixel == 2u && !vi_rgba5551_table_ready)
-        vi_build_rgba5551_table();
+    const vi_scanout_plan *plan = job->plan;
+    const sr_memory *memory = job->memory;
+    const uint32_t width = job->width, stride = job->stride;
 
     vi_row_cache cache;
     memset(&cache, 0, sizeof(cache));
@@ -799,7 +768,7 @@ static __attribute__((noinline)) sr_result vi_execute_filtered(
     const uint32_t active_begin = band_begin < width ? band_begin : width;
     const uint32_t active_end = band_end < width ? band_end : width;
 
-    for (uint32_t y = 0; y < height; y++) {
+    for (uint32_t y = begin; y < end; y++) {
         const uint32_t y_coordinate =
             plan->sample_y_start + y * plan->sample_y_add;
         const uint32_t scaled_row = y_coordinate >> 10;
@@ -813,16 +782,68 @@ static __attribute__((noinline)) sr_result vi_execute_filtered(
                 next_scaled_row / (uint32_t)SOFTRDP_SCALE,
                 next_scaled_row % (uint32_t)SOFTRDP_SCALE)
             : NULL;
-        sr_rgba8 *restrict destination = out->pixels + y * stride;
+        sr_rgba8 *restrict destination = job->pixels + y * stride;
         for (uint32_t x = 0; x < active_begin; x++) destination[x] = border;
         for (uint32_t x = active_end; x < width; x++) destination[x] = border;
         write_row(plan, row0, row1, y_fraction, scaled_source_width, y,
                   active_begin, active_end, destination);
     }
+}
 
+static void vi_scanout_worker(void *opaque, uint32_t id, uint32_t count)
+{
+    const vi_scanout_job *job = opaque;
+    /* Adjacent output rows reuse decoded source rows. Keep each band together
+     * and let its execution own a private row cache. Absolute y coordinates
+     * preserve sampling and dither regardless of the partition. */
+    const uint32_t begin = (uint32_t)((uint64_t)job->height * id / count);
+    const uint32_t end = (uint32_t)((uint64_t)job->height * (id + 1u) / count);
+    if (begin == end) return;
+    if (job->plan->output_transform == VI_OUTPUT_IDENTITY)
+        vi_execute_identity_rows(job, begin, end);
+    else
+        vi_execute_filtered_rows(job, begin, end);
+}
+
+sr_result vi_execute_scanout_threaded(const vi_scanout_plan *plan,
+                                     const sr_memory *memory,
+                                     sr_framebuffer *out, bool threaded)
+{
+    if (!plan || !memory || !out) return SR_ERROR_INVALID_ARGUMENT;
+    out->valid = false;
+    if (plan->state != VI_SCANOUT_READY) {
+        out->width = plan->scanout_width;
+        out->height = plan->scanout_height;
+        return SR_OK;
+    }
+    const uint32_t width = out->width ? out->width : plan->scanout_width;
+    const uint32_t height = out->height ? out->height : plan->scanout_height;
+    const uint32_t stride = out->stride_pixels ? out->stride_pixels : width;
+    if (!out->pixels || width != plan->scanout_width ||
+        height != plan->scanout_height || stride < width)
+        return SR_ERROR_INVALID_ARGUMENT;
+
+    /* Shared tables are fully published before any helper reads them. Frame
+     * metadata is likewise caller-owned and published only after completion. */
+    if (plan->bytes_per_pixel == 2u && !vi_rgba5551_table_ready)
+        vi_build_rgba5551_table();
+    vi_scanout_job job = {plan, memory, out->pixels, width, height, stride};
+    if (threaded && height > 1u) {
+        if (sr_threads_count() == 1u)
+            sr_threads_init(sr_threads_physical_cores());
+        sr_threads_run(vi_scanout_worker, &job);
+    } else {
+        vi_scanout_worker(&job, 0u, 1u);
+    }
     out->width = width;
     out->height = height;
     out->stride_pixels = stride;
     out->valid = true;
     return SR_OK;
+}
+
+sr_result vi_execute_scanout(const vi_scanout_plan *plan,
+                             const sr_memory *memory, sr_framebuffer *out)
+{
+    return vi_execute_scanout_threaded(plan, memory, out, false);
 }

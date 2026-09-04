@@ -109,6 +109,7 @@
 #define tmem_rgba16_decode_table SR_NS(tmem_rgba16_decode_table)
 #define vi_build_scanout_plan SR_NS(vi_build_scanout_plan)
 #define vi_execute_scanout SR_NS(vi_execute_scanout)
+#define vi_execute_scanout_threaded SR_NS(vi_execute_scanout_threaded)
 #define vi_init SR_NS(vi_init)
 #define vi_latch_registers SR_NS(vi_latch_registers)
 

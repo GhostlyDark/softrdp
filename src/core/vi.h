@@ -104,5 +104,10 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
 sr_result vi_execute_scanout(const vi_scanout_plan *plan,
                              const sr_memory *memory,
                              sr_framebuffer *out);
+/* Synchronous row-band dispatch. Source memory must remain stable until this
+ * returns; output pixels must not alias it. False keeps execution on caller. */
+sr_result vi_execute_scanout_threaded(const vi_scanout_plan *plan,
+                                     const sr_memory *memory,
+                                     sr_framebuffer *out, bool threaded);
 
 #endif

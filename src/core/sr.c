@@ -871,7 +871,8 @@ sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out)
     }
     ctx->vi_plan_prepared = false;
 
-    sr_result result = vi_execute_scanout(&ctx->vi_plan, &ctx->memory, out);
+    sr_result result = vi_execute_scanout_threaded(&ctx->vi_plan, &ctx->memory,
+                                                  out, ctx->host.threaded);
     ctx->vi_frame_count++;
 
     return result;
