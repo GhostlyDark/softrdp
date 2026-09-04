@@ -1,5 +1,7 @@
 #include "sampler_fast.h"
 
+#include <string.h>
+
 #define SR_ALWAYS_INLINE __attribute__((always_inline)) inline
 
 void sampler_fast_compile(rdp_texture_sample_state *sample)
@@ -57,6 +59,19 @@ void sampler_fast_compile(rdp_texture_sample_state *sample)
         sample->sampler_operation = RDP_SAMPLER_OP_IA8_BILERP_MASK_WRAP;
     else if (sample->sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP)
         sample->sampler_operation = RDP_SAMPLER_OP_CI4_TLUT_BILERP_MASK_WRAP;
+}
+
+bool sampler_fast_can_sample_compact_packet(
+    const rdp_texture_sample_state *sample)
+{
+    if (!sample) return false;
+    const rdp_sampler_class sampler_class = sample->sampler_class;
+    return sample->tile_index < 8u && sample->width && sample->height &&
+           (sampler_class == RDP_SAMPLER_I4_BILERP ||
+            sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP ||
+            sampler_class == RDP_SAMPLER_CI8_TLUT_BILERP ||
+            sampler_class == RDP_SAMPLER_I8_BILERP ||
+            sampler_class == RDP_SAMPLER_IA8_BILERP);
 }
 
 /* RGBA16 mask-wrap counterpart to the compact packet kernel below. Both axes
@@ -348,4 +363,80 @@ uint16_t sampler_fast_sample_compact_packet(
         return tmem_sample_compact_bilerp_block(tmem, sample, s_fixed, t_fixed,
                                                 lanes, count, out);
     }
+}
+
+bool sampler_fast_sample_lod_compact_packet(
+    const tmem_state *tmem,
+    const rdp_texture_sample_state textures0[8],
+    const rdp_texture_sample_state textures1[8],
+    const uint8_t *tile0,
+    const uint8_t *tile1,
+    const int32_t *s_fixed,
+    const int32_t *t_fixed,
+    uint16_t sample_mask,
+    uint16_t active_mask,
+    uint32_t count,
+    rdp_color *texels0,
+    rdp_color *texels1,
+    uint16_t *success_mask)
+{
+    if (!tmem || !textures0 || !textures1 || !tile0 || !tile1 ||
+        !s_fixed || !t_fixed || !texels0 || !texels1 || !success_mask)
+        return false;
+
+    uint64_t selected_pairs = 0u;
+    for (uint32_t lane = 0; lane < count; lane++) {
+        const uint16_t bit = (uint16_t)(1u << lane);
+        if (!(sample_mask & bit)) continue;
+        if (tile0[lane] >= 8u || tile1[lane] >= 8u) return false;
+        const rdp_texture_sample_state *texture0 = &textures0[tile0[lane]];
+        const rdp_texture_sample_state *texture1 = &textures1[tile1[lane]];
+        if (!sampler_fast_can_sample_compact_packet(texture0) ||
+            texture0->convert_enable ||
+            !sampler_fast_can_sample_compact_packet(texture1) ||
+            texture1->convert_one || texture1->convert_enable)
+            return false;
+        selected_pairs |= UINT64_C(1) << (tile0[lane] * 8u + tile1[lane]);
+    }
+    /* More groups replace the short scalar fallback with several tiny packet
+     * calls; observed coherent LOD workloads select at most two pairs. */
+    if (__builtin_popcountll(selected_pairs) > 2) return false;
+
+    uint16_t ok0_mask = 0u;
+    uint16_t ok1_mask = 0u;
+    uint16_t remaining = sample_mask;
+    while (remaining) {
+        const uint32_t first = (uint32_t)__builtin_ctz((unsigned)remaining);
+        const uint8_t group_tile0 = tile0[first];
+        const uint8_t group_tile1 = tile1[first];
+        uint16_t group = 0u;
+        for (uint32_t lane = 0; lane < count; lane++) {
+            const uint16_t bit = (uint16_t)(1u << lane);
+            if ((remaining & bit) && tile0[lane] == group_tile0 &&
+                tile1[lane] == group_tile1)
+                group |= bit;
+        }
+        const rdp_texture_sample_state *texture0 = &textures0[group_tile0];
+        const rdp_texture_sample_state *texture1 = &textures1[group_tile1];
+        const uint16_t group_ok0 = sampler_fast_sample_compact_packet(
+            tmem, texture0, s_fixed, t_fixed, group, count, texels0);
+        ok0_mask |= group_ok0;
+        const uint16_t active_group = group & active_mask;
+        /* Compiled states originate from fully initialized arrays, so complete
+         * equality means TEXEL1 can reuse TEXEL0, including its success bit. */
+        if (active_group && memcmp(texture0, texture1, sizeof(*texture0)) == 0) {
+            for (uint32_t lane = 0; lane < count; lane++) {
+                const uint16_t bit = (uint16_t)(1u << lane);
+                if (active_group & bit) texels1[lane] = texels0[lane];
+            }
+            ok1_mask |= group_ok0 & active_group;
+        } else if (active_group) {
+            ok1_mask |= sampler_fast_sample_compact_packet(
+                tmem, texture1, s_fixed, t_fixed, active_group, count, texels1);
+        }
+        remaining &= (uint16_t)~group;
+    }
+
+    *success_mask = ok0_mask & (uint16_t)(~active_mask | ok1_mask);
+    return true;
 }

@@ -239,22 +239,6 @@ static inline void store_unsampled_texels(rdp_fragment_block *block,
 }
 
 /*
- * True when `sample` would reach the compact bilinear path inside
- * tmem_sample_color_fixed5, i.e. it can be sampled by the batched
- * compiled compact packet sampler with identical results. The width/height/
- * stride and tile_index guards mirror the branch conditions in
- * tmem_sample_color_fixed5 so the batched path never diverges from scalar.
- */
-static inline bool sampler_batchable_compact(const rdp_texture_sample_state *s)
-{
-    const rdp_sampler_class sc = s->sampler_class;
-    return s->tile_index < 8u && s->width && s->height &&
-           (sc == RDP_SAMPLER_I4_BILERP || sc == RDP_SAMPLER_CI4_TLUT_BILERP ||
-            sc == RDP_SAMPLER_CI8_TLUT_BILERP ||
-            sc == RDP_SAMPLER_I8_BILERP || sc == RDP_SAMPLER_IA8_BILERP);
-}
-
-/*
  * Whether the tile-1 sample has to be taken at all, or already exists as the
  * tile-0 sample. In one-cycle mode primitive_state leaves texture_cycle1 a byte
  * copy of texture -- it is only recompiled for the two-cycle tile pair -- so
@@ -306,75 +290,30 @@ static __attribute__((noinline)) bool sample_lod_compact_packet(
         !needs_separate_texel1(primitive, true))
         return false;
 
-    uint64_t selected_pairs = 0u;
+    uint8_t tile0[RDP_PACKET_LANES];
+    uint8_t tile1[RDP_PACKET_LANES];
     for (uint32_t lane = 0; lane < count; lane++) {
-        const uint16_t bit = (uint16_t)(1u << lane);
-        if (!(sample_mask & bit)) continue;
-        const rdp_texture_sample_state *texture0 =
-            &primitive->lod_textures[lod[lane].tile0];
-        const rdp_texture_sample_state *texture1 =
-            &primitive->lod_textures_cycle1[lod[lane].tile1];
-        if (!sampler_batchable_compact(texture0) || texture0->convert_enable ||
-            !sampler_batchable_compact(texture1) || texture1->convert_one ||
-            texture1->convert_enable)
-            return false;
-        selected_pairs |= UINT64_C(1) <<
-            (lod[lane].tile0 * 8u + lod[lane].tile1);
+        tile0[lane] = lod[lane].tile0;
+        tile1[lane] = lod[lane].tile1;
     }
-    /* More groups would replace a short scalar loop with several tiny packet
-     * calls. The observed LOD workloads use at most two pairs per packet. */
-    if (__builtin_popcountll(selected_pairs) > 2) return false;
 
     rdp_color texels0[RDP_PACKET_LANES];
     rdp_color texels1[RDP_PACKET_LANES];
-    uint16_t ok0_mask = 0u;
-    uint16_t ok1_mask = 0u;
-    uint16_t reused1_mask = 0u;
-    uint16_t remaining = sample_mask;
-    while (remaining) {
-        const uint32_t first = (uint32_t)__builtin_ctz((unsigned)remaining);
-        const uint8_t tile0 = lod[first].tile0;
-        const uint8_t tile1 = lod[first].tile1;
-        uint16_t group = 0u;
-        for (uint32_t lane = 0; lane < count; lane++) {
-            const uint16_t bit = (uint16_t)(1u << lane);
-            if ((remaining & bit) && lod[lane].tile0 == tile0 &&
-                lod[lane].tile1 == tile1)
-                group |= bit;
-        }
-        const rdp_texture_sample_state *texture0 =
-            &primitive->lod_textures[tile0];
-        const rdp_texture_sample_state *texture1 =
-            &primitive->lod_textures_cycle1[tile1];
-        const uint16_t group_ok0 = sampler_fast_sample_compact_packet(
-            primitive->tmem, texture0,
-            block->sample_s, block->sample_t, group, count, texels0);
-        ok0_mask |= group_ok0;
-        const uint16_t active_group = group & block->active_mask;
-        /* Both arrays are fully zero-initialized before compilation, making a
-         * complete state comparison deterministic. Identical states sample
-         * the same coordinates from the same TMEM layout, so TEXEL1 can reuse
-         * TEXEL0 instead of repeating all index and TLUT reads. */
-        if (active_group &&
-            memcmp(texture0, texture1, sizeof(*texture0)) == 0) {
-            reused1_mask |= active_group;
-            ok1_mask |= group_ok0 & active_group;
-        } else if (active_group) {
-            ok1_mask |= sampler_fast_sample_compact_packet(
-                primitive->tmem, texture1,
-                block->sample_s, block->sample_t, active_group, count, texels1);
-        }
-        remaining &= (uint16_t)~group;
-    }
+    uint16_t success_mask;
+    if (!sampler_fast_sample_lod_compact_packet(
+            primitive->tmem, primitive->lod_textures,
+            primitive->lod_textures_cycle1, tile0, tile1,
+            block->sample_s, block->sample_t, sample_mask,
+            block->active_mask, count, texels0, texels1, &success_mask))
+        return false;
 
     for (uint32_t lane = 0; lane < count; lane++) {
         const uint16_t bit = (uint16_t)(1u << lane);
         if (!(sample_mask & bit)) continue;
         const bool active = (block->active_mask & bit) != 0u;
-        if ((ok0_mask & bit) && (!active || (ok1_mask & bit))) {
+        if (success_mask & bit) {
             store_texel(block->texel0, lane, texels0[lane]);
-            if (active) store_texel(block->texel1, lane,
-                (reused1_mask & bit) ? texels0[lane] : texels1[lane]);
+            if (active) store_texel(block->texel1, lane, texels1[lane]);
         } else {
             store_unsampled_texels(block, lane, color);
         }
@@ -400,7 +339,8 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
     const bool rgba16_batched = sampler == RDP_BLOCK_SAMPLER_RGBA16_BILERP;
     const bool ci4_point_batched =
         sampler == RDP_BLOCK_SAMPLER_CI4_TLUT_POINT;
-    const bool compact_batched = sampler_batchable_compact(&primitive->texture);
+    const bool compact_batched =
+        sampler_fast_can_sample_compact_packet(&primitive->texture);
     if (rgba16_batched || ci4_point_batched || compact_batched) {
         if (!uses_lod && color->needs_texel0) {
             const uint16_t sample_mask =
@@ -425,7 +365,7 @@ static SR_ALWAYS_INLINE void sample_triangle_texture_block(
             const bool sample_texel1 = needs_separate_texel1(primitive, false);
             const bool texel1_batched = sample_texel1 &&
                 !primitive->texture_cycle1.convert_one &&
-                sampler_batchable_compact(&primitive->texture_cycle1);
+                sampler_fast_can_sample_compact_packet(&primitive->texture_cycle1);
             if (texel1_batched)
                 ok1_mask = sampler_fast_sample_compact_packet(
                     tmem, &primitive->texture_cycle1, block->sample_s,
@@ -1170,7 +1110,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
             const bool ci4_point_batched =
                 sampler == RDP_BLOCK_SAMPLER_CI4_TLUT_POINT;
             const bool compact_batched =
-                sampler_batchable_compact(&primitive->texture);
+                sampler_fast_can_sample_compact_packet(&primitive->texture);
             if (rgba16_batched || ci4_point_batched || compact_batched) {
                 if (color->needs_texel0) {
                     int32_t s_arr[RDP_PACKET_LANES];
@@ -1206,7 +1146,7 @@ static SR_ALWAYS_INLINE sr_result pipeline_render_rectangle_span_specialized(
                         needs_separate_texel1(primitive, false);
                     const bool texel1_batched = sample_texel1 &&
                         !primitive->texture_cycle1.convert_one &&
-                        sampler_batchable_compact(&primitive->texture_cycle1);
+                        sampler_fast_can_sample_compact_packet(&primitive->texture_cycle1);
                     if (texel1_batched)
                         ok1_mask = sampler_fast_sample_compact_packet(
                             primitive->tmem, &primitive->texture_cycle1, s_arr,
