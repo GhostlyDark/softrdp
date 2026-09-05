@@ -499,7 +499,7 @@ static inline bool tmem_fetch_color_local(const tmem_state *tmem,
         } else if (tile->size == RDP_SIZE_8BPP && address.bytes == 1) {
             index = tmem->bytes[address.byte];
         } else if (tile->size == RDP_SIZE_16BPP && address.bytes == 2) {
-            index = tmem->bytes[address.byte];
+            index = tmem_read_native16(tmem, address.byte) >> 8;
         } else {
             return false;
         }
