@@ -860,9 +860,9 @@ sr_result vi_execute_scanout_threaded(const vi_scanout_plan *plan,
         vi_build_rgba5551_table();
     vi_scanout_job job = {plan, memory, out->pixels, width, height, stride};
     if (threaded && height > 1u) {
-        if (sr_threads_count() == 1u)
-            sr_threads_init(sr_threads_physical_cores());
-        sr_threads_run(vi_scanout_worker, &job);
+        if (sr_vi_threads_count() == 1u)
+            sr_vi_threads_init(sr_threads_physical_cores());
+        sr_vi_threads_run(vi_scanout_worker, &job);
     } else {
         vi_scanout_worker(&job, 0u, 1u);
     }

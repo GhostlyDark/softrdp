@@ -19,6 +19,12 @@
  * scanline) outweighs what another core adds. */
 #define SR_THREADS_MAX 12u
 
+void sr_vi_threads_init(uint32_t worker_count);
+uint32_t sr_vi_threads_count(void);
+void sr_vi_threads_run(void (*fn)(void *, uint32_t, uint32_t), void *ctx);
+void sr_vi_threads_shutdown(void);
+
+
 /* Idempotent. Creates worker_count workers (clamped to [1, SR_THREADS_MAX]) on
  * first call; later calls are no-ops until sr_threads_shutdown. Worker 0 always
  * runs on the caller, so a count of 1 creates no thread at all. */

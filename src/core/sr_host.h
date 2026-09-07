@@ -45,7 +45,8 @@ typedef struct sr_host_interface {
      */
     uint32_t scale;
     /*
-     * Replay each batch across one worker per physical core. False builds the
+     * Replay batches on a persistent asynchronous executor and scanline pool,
+     * using one worker per physical core. False builds the
      * pool one worker wide, which is the same shape a single-core machine
      * produces - not a second code path.
      *

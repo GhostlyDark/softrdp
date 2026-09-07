@@ -1,4 +1,5 @@
 #include "sr.h"
+#include "sr_async.h"
 
 #include "rdp_commands.h"
 #include "combiner.h"
@@ -14,7 +15,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct prepared_range { uint32_t begin, end; } prepared_range;
+
+typedef struct command_batch {
+    sr_context *ctx;
+    uint32_t *words;
+    uint32_t count, first;
+    uint32_t color_addr, depth_addr, color_bytes, depth_bytes;
+} command_batch;
+
 struct sr_context {
+    void *allocation;
     sr_host_interface host;
     sr_memory memory;
     rdp_state rdp;
@@ -23,8 +34,21 @@ struct sr_context {
     vi_scanout_plan vi_plan;
     bool vi_plan_prepared;
     sr_debug_stats debug;
+    sr_debug_stats render_debug;
+    sr_async *executor;
+    uint32_t worker_count;
+    command_batch *segments;
+    uint32_t segment_count, segment_capacity, segment_start;
+    uint32_t batch_target_words;
+    uint32_t epoch_batches;
+    uint64_t epoch_words;
+#if SOFTRDP_SCALE > 1
+    prepared_range *prepared;
+    uint32_t prepared_count, prepared_capacity;
+    bool reference_fallback;
+#endif
 
-    /* Command batch buffer (flushed at SYNC_FULL / sr_flush) */
+    /* Producer storage: sealed at complete-command cuts and worker hazards. */
     uint32_t *cmd_buffer;
     uint32_t cmd_buffer_words;
     uint32_t cmd_buffer_capacity;
@@ -46,7 +70,9 @@ struct sr_context {
     uint32_t fb_height;
     bool fb_color_write_pending;
     bool fb_depth_write_pending;
+    bool fb_depth_access_pending;
     bool fb_z_update;
+    bool fb_z_compare;
 
     /* Secondary worker states are seeded on demand on first multi-threaded
      * dispatch, and thereafter updated in lockstep with the primary state by
@@ -101,6 +127,7 @@ size_t sr_state_snapshot_size(void)
 sr_result sr_save_state(const sr_context *ctx, void *data, size_t size)
 {
     if (!ctx || !data || size != sizeof(sr_state_snapshot)) return SR_ERROR_INVALID_ARGUMENT;
+    sr_async_wait(ctx->executor);
     sr_state_snapshot snapshot;
     memset(&snapshot, 0, sizeof(snapshot));
     snapshot.magic = SR_STATE_SNAPSHOT_MAGIC;
@@ -114,6 +141,7 @@ sr_result sr_save_state(const sr_context *ctx, void *data, size_t size)
 sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
 {
     if (!ctx || !data) return SR_ERROR_INVALID_ARGUMENT;
+    sr_flush(ctx);
     if (size == sizeof(sr_state_snapshot_legacy)) {
         sr_state_snapshot_legacy legacy;
         memcpy(&legacy, data, sizeof(legacy));
@@ -123,6 +151,7 @@ sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
         memcpy(&ctx->rdp, legacy.rdp, sizeof(legacy.rdp));
         ctx->tmem = legacy.tmem;
         ctx->fb_z_update = ctx->rdp.other_modes.z_update;
+        ctx->fb_z_compare = ctx->rdp.other_modes.z_compare;
         ctx->workers_seeded = false;
         pipeline_compile_cache_reset();
         return SR_OK;
@@ -135,6 +164,7 @@ sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
     ctx->rdp = snapshot.rdp;
     ctx->tmem = snapshot.tmem;
     ctx->fb_z_update = ctx->rdp.other_modes.z_update;
+    ctx->fb_z_compare = ctx->rdp.other_modes.z_compare;
     ctx->workers_seeded = false;
     pipeline_compile_cache_reset();
     return SR_OK;
@@ -156,14 +186,14 @@ static sr_result execute_rdp_command(sr_context *ctx, rdp_command *cmd)
     if (result == SR_OK)
         result = rdp_execute_command(&ctx->memory, &ctx->tmem, &ctx->rdp, cmd);
     if (result != SR_OK) {
-        capture_texture_debug(&ctx->debug, &ctx->rdp, cmd);
+        capture_texture_debug(&ctx->render_debug, &ctx->rdp, cmd);
         return result;
     }
-    ctx->debug.color_image_format = (uint32_t)ctx->rdp.color_image.format;
-    ctx->debug.color_image_size = (uint32_t)ctx->rdp.color_image.size;
-    ctx->debug.color_image_width = ctx->rdp.color_image.width;
-    ctx->debug.color_image_address = ctx->rdp.color_image.address;
-    capture_texture_debug(&ctx->debug, &ctx->rdp, cmd);
+    ctx->render_debug.color_image_format = (uint32_t)ctx->rdp.color_image.format;
+    ctx->render_debug.color_image_size = (uint32_t)ctx->rdp.color_image.size;
+    ctx->render_debug.color_image_width = ctx->rdp.color_image.width;
+    ctx->render_debug.color_image_address = ctx->rdp.color_image.address;
+    capture_texture_debug(&ctx->render_debug, &ctx->rdp, cmd);
     return SR_OK;
 }
 
@@ -248,9 +278,9 @@ static void replay_run(void *user, uint32_t worker_id, uint32_t worker_count)
         if (worker_id == 0u) {
             /* Lead worker owns the canonical state and debug side effects,
              * matching the single-threaded path exactly. */
-            ctx->debug.last_command_id = (uint32_t)cid;
+            ctx->render_debug.last_command_id = (uint32_t)cid;
             r = execute_rdp_command(ctx, &cmd);
-            ctx->debug.last_result = r;
+            ctx->render_debug.last_result = r;
         } else {
             r = rdp_decode_command(&cmd);
             if (r == SR_OK)
@@ -305,6 +335,7 @@ static void fb_note_draw(sr_context *ctx)
 {
     ctx->fb_color_write_pending = true;
     if (ctx->fb_z_update) ctx->fb_depth_write_pending = true;
+    if (ctx->fb_z_update || ctx->fb_z_compare) ctx->fb_depth_access_pending = true;
 }
 
 /* Height of the buffer, not of what has been drawn into it: the scissor is
@@ -330,8 +361,8 @@ static bool tmem_load_needs_flush(const sr_context *ctx)
     return false;
 }
 
-/* Threaded batch replay. Commands accumulate into a batch buffer and are
- * replayed at SYNC_FULL. The replay is split across the worker pool: every
+/* Threaded batch replay. Sealed batches execute in FIFO order, and SyncFull
+ * waits for their completion. Replay is split across the worker pool: every
  * worker replays every command of every batch from its own rdp/tmem state (so
  * state stays consistent) and renders only its interleaved scanlines. In-order
  * replay preserves the temporal coupling between texture loads and later draws.
@@ -345,7 +376,7 @@ static bool tmem_load_needs_flush(const sr_context *ctx)
 static uint32_t replay_worker_count(const sr_context *ctx)
 {
     if (!ctx->host.threaded) return 1u;
-    /* One worker per physical core. Hyperthread siblings share the cache and
+    /* At most one worker per physical core. Hyperthread siblings share the cache and
      * the vector units the span loops lean on, and every worker additionally
      * replays the whole batch's setup work, so pairing workers onto one core
      * costs more in duplicated replay than it wins in occupancy.
@@ -353,7 +384,7 @@ static uint32_t replay_worker_count(const sr_context *ctx)
      * Sound at every scale: workers are partitioned by raster row, and a raster
      * row is a row of the render target at any scale, so two workers never hold
      * the same pixel. */
-    return sr_threads_physical_cores();
+    return ctx->worker_count;
 }
 
 /* Render the accumulated batch: replay it across the worker pool, then reset. */
@@ -371,29 +402,70 @@ static void fb_extent(const sr_context *ctx, uint32_t *color, uint32_t *depth)
 }
 #endif
 
-static void cmdbuf_flush(sr_context *ctx)
-{
-    if (ctx->cmd_buffer_words == 0u) return;
 
 #if SOFTRDP_SCALE > 1
-    /*
-     * Import before the batch renders: the pending commands blend against and
-     * depth-test what is already in these buffers, and anything that reached
-     * them from outside the renderer is in sample 0 alone until now.
-     */
-    {
-        uint32_t color_bytes, depth_bytes;
-        fb_extent(ctx, &color_bytes, &depth_bytes);
-        if (color_bytes) sr_memory_import_foreign(&ctx->memory, ctx->fb_addr, color_bytes);
-        if (depth_bytes && ctx->fb_depth_addr)
-            sr_memory_import_foreign(&ctx->memory, ctx->fb_depth_addr, depth_bytes);
+/* Prepare each address only once between completion fences. Storage cuts and
+ * worker hazards do not re-import renderer output. Completed ranges are copied
+ * to the reference at SyncFull, before the game may reuse/display them. */
+static void prepare_render_range(sr_context *ctx, uint32_t addr, uint32_t bytes)
+{
+    if (!bytes || !ctx->memory.rdram_size) return;
+    uint32_t first = mask_addr(&ctx->memory, addr) & ~3u;
+    uint32_t count = (bytes + 3u) / 4u;
+    if (count > (ctx->memory.rdram_size - first) / 4u)
+        count = (ctx->memory.rdram_size - first) / 4u;
+    uint32_t end = first + count * 4u;
+    uint32_t cursor = first;
+    for (uint32_t i = 0; i < ctx->prepared_count && cursor < end; i++) {
+        prepared_range range = ctx->prepared[i];
+        if (range.end <= cursor) continue;
+        if (range.begin >= end) break;
+        if (range.begin > cursor)
+            sr_memory_import_foreign(&ctx->memory, cursor, range.begin - cursor);
+        cursor = range.end;
     }
+    if (cursor < end) sr_memory_import_foreign(&ctx->memory, cursor, end - cursor);
+
+    uint32_t lo = 0;
+    while (lo < ctx->prepared_count && ctx->prepared[lo].end < first) lo++;
+    uint32_t hi = lo;
+    while (hi < ctx->prepared_count && ctx->prepared[hi].begin <= end) {
+        if (ctx->prepared[hi].begin < first) first = ctx->prepared[hi].begin;
+        if (ctx->prepared[hi].end > end) end = ctx->prepared[hi].end;
+        hi++;
+    }
+    if (hi == lo && ctx->prepared_count == ctx->prepared_capacity) {
+        uint32_t capacity = ctx->prepared_capacity ? ctx->prepared_capacity * 2u : 16u;
+        prepared_range *grown = realloc(ctx->prepared, capacity * sizeof(*grown));
+        if (!grown) { ctx->reference_fallback = true; return; }
+        ctx->prepared = grown;
+        ctx->prepared_capacity = capacity;
+    }
+    memmove(ctx->prepared + lo + 1u, ctx->prepared + hi,
+            (ctx->prepared_count - hi) * sizeof(*ctx->prepared));
+    ctx->prepared[lo] = (prepared_range){first, end};
+    ctx->prepared_count = ctx->prepared_count - (hi - lo) + 1u;
+}
 #endif
 
+static void execute_batch(void *opaque)
+{
+    static sr_context *previous_context;
+    command_batch *batch = opaque;
+    sr_context *ctx = batch->ctx;
+    if (previous_context != ctx) {
+        pipeline_compile_cache_reset();
+        previous_context = ctx;
+    }
+#if SOFTRDP_SCALE > 1
+    prepare_render_range(ctx, batch->color_addr, batch->color_bytes);
+    if (batch->depth_addr)
+        prepare_render_range(ctx, batch->depth_addr, batch->depth_bytes);
+#endif
     replay_job job;
     job.ctx = ctx;
-    job.words = ctx->cmd_buffer;
-    job.word_count = ctx->cmd_buffer_words;
+    job.words = batch->words;
+    job.word_count = batch->count;
     job.rdp[0] = &ctx->rdp;
     job.tmem[0] = &ctx->tmem;
     job.result[0] = SR_OK;
@@ -427,43 +499,127 @@ static void cmdbuf_flush(sr_context *ctx)
     ctx->rdp.worker_offset = 0u;
     ctx->rdp.worker_stride = 1u;
     for (uint32_t i = 0u; i < workers; i++)
-        if (job.result[i] != SR_OK) ctx->debug.last_result = job.result[i];
-
+        if (job.result[i] != SR_OK) ctx->render_debug.last_result = job.result[i];
 #if SOFTRDP_SCALE > 1
-    /*
-     * Take the result as the new reference. Without this the next import sees
-     * everything the batch just drew as a foreign write and flattens it onto
-     * sample 0 - which is exactly how the first attempt at this went wrong.
-     */
-    {
-        uint32_t color_bytes, depth_bytes;
-        fb_extent(ctx, &color_bytes, &depth_bytes);
-        if (color_bytes) sr_memory_take_reference(&ctx->memory, ctx->fb_addr, color_bytes);
-        if (depth_bytes && ctx->fb_depth_addr)
-            sr_memory_take_reference(&ctx->memory, ctx->fb_depth_addr, depth_bytes);
+    /* Only allocation failure loses epoch tracking. Preserve correctness with
+     * the old bulk operation in that exceptional path, never pixel stores. */
+    if (ctx->reference_fallback) {
+        sr_memory_take_reference(&ctx->memory, batch->color_addr, batch->color_bytes);
+        if (batch->depth_addr)
+            sr_memory_take_reference(&ctx->memory, batch->depth_addr, batch->depth_bytes);
     }
 #endif
+}
 
-    ctx->cmd_buffer_words = 0u;
+typedef struct queued_batch {
+    sr_context *ctx;
+    uint32_t *words;
+    command_batch *segments;
+    uint32_t segment_count;
+    command_batch tail;
+} queued_batch;
+
+static command_batch pending_segment(sr_context *ctx)
+{
+    command_batch segment = {0};
+    segment.ctx = ctx;
+    segment.first = ctx->segment_start;
+    segment.count = ctx->cmd_buffer_words - ctx->segment_start;
+    segment.color_addr = ctx->fb_addr;
+    segment.depth_addr = ctx->fb_depth_addr;
+#if SOFTRDP_SCALE > 1
+    if (ctx->fb_color_write_pending)
+        fb_extent(ctx, &segment.color_bytes, &segment.depth_bytes);
+    if (!ctx->fb_depth_access_pending) segment.depth_bytes = 0;
+#endif
+    return segment;
+}
+
+static void clear_segment_writes(sr_context *ctx)
+{
     ctx->fb_color_write_pending = false;
     ctx->fb_depth_write_pending = false;
+    ctx->fb_depth_access_pending = false;
+}
+
+/* A worker barrier is a segment inside a job, not a producer queue dispatch. */
+static bool cmdbuf_cut(sr_context *ctx)
+{
+    if (ctx->segment_start == ctx->cmd_buffer_words) return true;
+    if (ctx->segment_count == ctx->segment_capacity) {
+        uint32_t capacity = ctx->segment_capacity ? ctx->segment_capacity * 2u : 16u;
+        command_batch *grown = realloc(ctx->segments, capacity * sizeof(*grown));
+        if (!grown) return false;
+        ctx->segments = grown;
+        ctx->segment_capacity = capacity;
+    }
+    ctx->segments[ctx->segment_count++] = pending_segment(ctx);
+    ctx->segment_start = ctx->cmd_buffer_words;
+    clear_segment_writes(ctx);
+    return true;
+}
+
+static void execute_queued_batch(void *opaque)
+{
+    queued_batch *batch = opaque;
+    for (uint32_t i = 0; i < batch->segment_count; i++) {
+        command_batch segment = batch->segments[i];
+        segment.words = batch->words + segment.first;
+        execute_batch(&segment);
+    }
+    if (batch->tail.count) {
+        batch->tail.words = batch->words + batch->tail.first;
+        execute_batch(&batch->tail);
+    }
+}
+
+static void execute_owned_batch(void *opaque)
+{
+    queued_batch *batch = opaque;
+    execute_queued_batch(batch);
+    free(batch->segments);
+    free(batch->words);
+    free(batch);
+}
+
+static void cmdbuf_flush(sr_context *ctx)
+{
+    if (!ctx->cmd_buffer_words) return;
+    queued_batch batch = {ctx, ctx->cmd_buffer, ctx->segments,
+                          ctx->segment_count, pending_segment(ctx)};
+    queued_batch *owned = ctx->executor ? malloc(sizeof(*owned)) : NULL;
+    if (owned) {
+        *owned = batch;
+        ctx->cmd_buffer = NULL;
+        ctx->cmd_buffer_capacity = 0;
+        ctx->segments = NULL;
+        ctx->segment_capacity = 0;
+        ctx->epoch_batches++;
+        ctx->debug.submitted_batches++;
+        sr_async_submit(ctx->executor, execute_owned_batch, owned);
+    } else {
+        sr_async_wait(ctx->executor);
+        if (ctx->executor) pipeline_compile_cache_reset();
+        execute_queued_batch(&batch);
+        if (ctx->executor) pipeline_compile_cache_reset();
+    }
+    ctx->cmd_buffer_words = 0;
+    ctx->segment_count = ctx->segment_start = 0;
+    clear_segment_writes(ctx);
 }
 
 /*
  * Whether this command ends the batch, asked WITHOUT touching the tracked
- * state. The pending batch drew into the current target, so the flush it
- * triggers has to see that target - not the one this command is about to
- * install. Answering and mutating in one step pointed the reference refresh at
- * the wrong buffer, which left the drawn buffer permanently marked as
- * foreign-written and got its supersampled content flattened on the next batch.
+ * state. Seal the old target's immutable import extent before tracking the
+ * following target. These cuts order RDP workers; they do not wait for the CPU
+ * or refresh the 2x reference image.
  */
 static bool hazard_needs_flush(const sr_context *ctx, const rdp_command *cmd)
 {
     /* Switching either render target is itself a flush point; that is what lets
      * a single tracked framebuffer suffice, since pending writes then always
-     * belong to the current target. The depth buffer counts too: without a
-     * flush here the batch's reference refresh would be applied to whichever
-     * depth buffer happened to be bound last. */
+     * belong to the current target. The depth buffer counts too, so each batch
+     * carries the correct destination range for first-use preparation. */
     switch (cmd->id) {
     case RDP_CMD_SET_COLOR_IMAGE:
         return cmd->decoded.set_color_image.address != ctx->fb_addr ||
@@ -516,6 +672,7 @@ static bool hazard_track(sr_context *ctx, const rdp_command *cmd)
         return false;
     case RDP_CMD_SET_OTHER_MODES:
         ctx->fb_z_update = cmd->decoded.set_other_modes.z_update;
+        ctx->fb_z_compare = cmd->decoded.set_other_modes.z_compare;
         return false;
 
     case RDP_CMD_FILL_TRIANGLE:
@@ -639,10 +796,16 @@ static uint32_t g_live_contexts;
 
 sr_context *sr_create(const sr_host_interface *host)
 {
-    sr_context *ctx = calloc(1, sizeof(*ctx));
-    if (!ctx) {
+    /* TMEM/state members can require wider alignment than malloc guarantees. */
+    const size_t alignment = _Alignof(sr_context);
+    void *allocation = calloc(1, sizeof(sr_context) + alignment - 1u);
+    if (!allocation) {
         return NULL;
     }
+    sr_context *ctx = (sr_context *)(((uintptr_t)allocation + alignment - 1u) &
+                                    ~(uintptr_t)(alignment - 1u));
+    ctx->allocation = allocation;
+    ctx->batch_target_words = 65536u;
 
     sr_set_host(ctx, host);
     rdp_state_init(&ctx->rdp);
@@ -653,6 +816,7 @@ sr_context *sr_create(const sr_host_interface *host)
     if (g_live_contexts == 0u)
         fragment_profile_reset();
     g_live_contexts++;
+    if (host && host->threaded) ctx->executor = sr_async_create();
     return ctx;
 }
 
@@ -660,6 +824,22 @@ void sr_flush(sr_context *ctx)
 {
     if (!ctx) return;
     cmdbuf_flush(ctx);
+    sr_async_wait(ctx->executor);
+#if SOFTRDP_SCALE > 1
+    for (uint32_t i = 0; i < ctx->prepared_count; i++) {
+        const prepared_range range = ctx->prepared[i];
+        sr_memory_take_reference(&ctx->memory, range.begin, range.end - range.begin);
+    }
+    ctx->prepared_count = 0;
+    ctx->reference_fallback = false;
+#endif
+    if (ctx->epoch_words) {
+        uint64_t target = (ctx->epoch_words + 2u) / 3u;
+        ctx->batch_target_words = target < 32768u ? 32768u :
+                                  target > UINT32_MAX ? UINT32_MAX : (uint32_t)target;
+        ctx->epoch_words = 0;
+    }
+    ctx->epoch_batches = 0;
 }
 
 
@@ -676,16 +856,23 @@ uint32_t sr_debug_read_sample(const sr_context *ctx, uint32_t address,
 void sr_destroy(sr_context *ctx)
 {
     if (!ctx) return;
+    sr_async_destroy(ctx->executor);
+    free(ctx->segments);
+#if SOFTRDP_SCALE > 1
+    free(ctx->prepared);
+#endif
     free(ctx->cmd_buffer);
     sr_memory_release(&ctx->memory);
-    free(ctx);
+    free(ctx->allocation);
 
     /* Join the workers once nothing is left to render. Letting them run to
      * process exit is survivable on Windows, but this code ships as a plugin
      * that the host can unload: a worker parked in a library that has just been
      * unmapped takes the process down on the next plugin swap. */
-    if (g_live_contexts > 0u && --g_live_contexts == 0u)
+    if (g_live_contexts > 0u && --g_live_contexts == 0u) {
         sr_threads_shutdown();
+        sr_vi_threads_shutdown();
+    }
 }
 
 void sr_set_host(sr_context *ctx, const sr_host_interface *host)
@@ -694,6 +881,7 @@ void sr_set_host(sr_context *ctx, const sr_host_interface *host)
         return;
     }
 
+    sr_async_wait(ctx->executor);
     if (host) {
         ctx->host = *host;
     } else {
@@ -701,6 +889,10 @@ void sr_set_host(sr_context *ctx, const sr_host_interface *host)
     }
 
     sr_memory_init(&ctx->memory, &ctx->host);
+    ctx->worker_count = ctx->host.threaded ? sr_threads_physical_cores() : 1u;
+#if SOFTRDP_SCALE > 1
+    ctx->prepared_count = 0;
+#endif
 }
 
 static sr_result sr_process_rdp_list_internal(sr_context *ctx)
@@ -780,7 +972,9 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
         probe.word_count = (uint8_t)ctx->cmd_word_count;
         memcpy(probe.words, ctx->cmd_words, ctx->cmd_word_count * sizeof(uint32_t));
         if (rdp_decode_command(&probe) == SR_OK) {
-            if (hazard_needs_flush(ctx, &probe)) cmdbuf_flush(ctx);
+            if (hazard_needs_flush(ctx, &probe)) {
+                if (!ctx->executor || !cmdbuf_cut(ctx)) cmdbuf_flush(ctx);
+            }
             hazard_track(ctx, &probe);
         }
 
@@ -788,6 +982,7 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
             /* Out of memory: render what we have to bound the buffer, then
              * retry the append. */
             cmdbuf_flush(ctx);
+            if (rdp_decode_command(&probe) == SR_OK) hazard_track(ctx, &probe);
             if (!cmdbuf_append(ctx, ctx->cmd_words, ctx->cmd_word_count)) {
                 ctx->cmd_words_loaded = 0;
                 ctx->debug.last_result = SR_ERROR_INVALID_ARGUMENT;
@@ -795,12 +990,19 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
                 return SR_ERROR_INVALID_ARGUMENT;
             }
         }
+        ctx->epoch_words += ctx->cmd_word_count;
         ctx->cmd_words_loaded = 0;
+
+        /* Only a few coarse jobs per epoch; serial replay has no storage cuts.
+         * Adapt to the previous epoch, keeping a 128 KiB minimum job size. */
+        if (ctx->executor && ctx->epoch_batches < 2u &&
+            ctx->cmd_buffer_words >= ctx->batch_target_words)
+            cmdbuf_flush(ctx);
 
         if (id == RDP_CMD_SYNC_FULL) {
             /* SYNC_FULL is the LOW-profile flush point: render the batch, then
              * raise the interrupt so the CPU sees completed rendering. */
-            cmdbuf_flush(ctx);
+            sr_flush(ctx);
             raise_dp_interrupt(ctx);
         }
     }
@@ -831,18 +1033,48 @@ sr_result sr_process_rdp_list(sr_context *ctx)
  * movie frame - including a small patch written into a buffer the renderer HAS
  * drawn, which nothing else here would notice.
  */
+#if SOFTRDP_SCALE > 1
+static void scanout_window(const sr_context *ctx, uint32_t *start, uint32_t *bytes)
+{
+    const vi_scanout_plan *plan = &ctx->vi_plan;
+    const uint32_t size = ctx->memory.rdram_size;
+    *start = *bytes = 0;
+    if (plan->state != VI_SCANOUT_READY || !plan->output_height || !size) return;
+    const uint32_t rows = (plan->active_y_end - plan->active_y_begin) * SOFTRDP_SCALE;
+    if (!rows) return;
+    const uint32_t last_coordinate = plan->sample_y_start + (rows - 1u) * plan->sample_y_add;
+    int32_t first_row = (int32_t)(plan->sample_y_start >> 10);
+    uint32_t last_row = last_coordinate >> 10;
+    if (plan->aa_mode != 3u && ((last_coordinate >> 5) & 31u)) last_row++;
+    const bool aa = plan->aa_mode < 2u;
+    if (aa) { first_row--; last_row++; }
+    first_row >>= SR_SCALE_LOG2;
+    last_row >>= SR_SCALE_LOG2;
+    const uint32_t x_border = aa ? 1u : 0u;
+    const int64_t begin = (int64_t)plan->origin +
+        ((int64_t)first_row * plan->source_stride - x_border) * plan->bytes_per_pixel;
+    const int64_t end = (int64_t)plan->origin +
+        ((int64_t)last_row * plan->source_stride + plan->source_width + x_border) *
+        plan->bytes_per_pixel;
+    const int64_t aligned_begin = begin & ~(int64_t)3;
+    const uint64_t length = (uint64_t)(((end + 3) & ~(int64_t)3) - aligned_begin);
+    *start = mask_addr(&ctx->memory, (uint32_t)aligned_begin);
+    *bytes = length >= size ? size : (uint32_t)length;
+}
+#endif
+
 static void import_scanout_range(sr_context *ctx)
 {
 #if SOFTRDP_SCALE > 1
-    const vi_scanout_plan *plan = &ctx->vi_plan;
-    if (plan->state != VI_SCANOUT_READY || plan->output_height == 0u ||
-        plan->source_stride == 0u)
-        return;
-    /* Two rows past the last sampled line: vertical interpolation reaches into
-     * the next one. */
-    const uint32_t rows = plan->y_samples[plan->output_height - 1u].source_y + 2u;
-    sr_memory_import_foreign(&ctx->memory, plan->origin,
-                             plan->source_stride * rows * plan->bytes_per_pixel);
+    uint32_t start, remaining;
+    scanout_window(ctx, &start, &remaining);
+    while (remaining) {
+        uint32_t available = ctx->memory.rdram_size - start;
+        uint32_t bytes = remaining < available ? remaining : available;
+        sr_memory_import_foreign(&ctx->memory, start, bytes);
+        remaining -= bytes;
+        start = 0;
+    }
 #else
     (void)ctx;
 #endif
@@ -867,11 +1099,13 @@ sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out)
         vi_build_scanout_plan(&ctx->vi, &ctx->memory, &ctx->vi_plan);
         ctx->vi_plan.dither_frame = ctx->vi_frame_count;
         note_scanout(ctx);
-        import_scanout_range(ctx);
     }
     ctx->vi_plan_prepared = false;
+    /* The CPU may have written since sr_get_vi_frame_info prepared the plan. */
+    import_scanout_range(ctx);
 
-    sr_result result = vi_execute_scanout_threaded(&ctx->vi_plan, &ctx->memory,
+    sr_result result = vi_execute_scanout_threaded(&ctx->vi_plan,
+                                                  &ctx->memory,
                                                   out, ctx->host.threaded);
     ctx->vi_frame_count++;
 
@@ -885,7 +1119,6 @@ sr_result sr_get_vi_frame_info(sr_context *ctx, sr_vi_frame_info *info)
     vi_build_scanout_plan(&ctx->vi, &ctx->memory, &ctx->vi_plan);
     ctx->vi_plan.dither_frame = ctx->vi_frame_count;
     note_scanout(ctx);
-    import_scanout_range(ctx);
     ctx->vi_plan_prepared = true;
     info->width = ctx->vi_plan.scanout_width;
     info->height = ctx->vi_plan.scanout_height;
@@ -902,7 +1135,18 @@ sr_debug_stats sr_get_debug_stats(const sr_context *ctx)
     sr_debug_stats stats = {0};
 
     if (ctx) {
-        stats = ctx->debug;
+        sr_async_wait(ctx->executor);
+        stats = ctx->render_debug;
+        stats.submitted_batches = ctx->debug.submitted_batches;
+        stats.last_list_current = ctx->debug.last_list_current;
+        stats.last_list_end = ctx->debug.last_list_end;
+        stats.last_list_bytes = ctx->debug.last_list_bytes;
+        stats.last_command_address = ctx->debug.last_command_address;
+        stats.scanout_origin = ctx->debug.scanout_origin;
+        stats.scanout_state = ctx->debug.scanout_state;
+        stats.scanout_width = ctx->debug.scanout_width;
+        stats.scanout_height = ctx->debug.scanout_height;
+        if (ctx->debug.last_result != SR_OK) stats.last_result = ctx->debug.last_result;
         stats.fragment_profile = fragment_profile_snapshot();
     }
 

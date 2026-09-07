@@ -409,7 +409,7 @@ static _Thread_local bool cache_has_depth;
 static _Thread_local bool cache_fill_mode;
 static _Thread_local bool cache_valid;
 static _Thread_local bool cache_dirty;
-static volatile uint32_t cache_generation = 1u;
+static _Atomic uint32_t cache_generation = 1u;
 static _Thread_local uint32_t cache_seen_generation;
 
 void pipeline_compile_cache_invalidate(void)

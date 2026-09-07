@@ -71,10 +71,9 @@ void sr_memory_release(sr_memory *mem);
  * reference. Call it before reading a range that something else may have
  * touched - before rendering into a buffer, and before scanning one out.
  *
- * sr_memory_take_reference takes the range as the new reference without
- * importing. Call it after rendering, so the renderer's own output is not
- * mistaken for a foreign write next time round - without it the following
- * import flattens everything the batch just drew.
+ * sr_memory_take_reference records completed renderer ranges at the completion
+ * fence. It is deliberately a bulk copy, not an extra store in the pixel loop.
+ * VI may consume a different completed buffer while RDP writes the next one.
  *
  * Both are no-ops at scale 1, where there are no other samples.
  */

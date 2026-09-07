@@ -71,6 +71,7 @@ typedef struct sr_debug_stats {
     uint32_t scanout_width;
     uint32_t scanout_height;
     sr_fragment_profile fragment_profile;
+    uint32_t submitted_batches;
 } sr_debug_stats;
 
 sr_context *sr_create(const sr_host_interface *host);
@@ -79,9 +80,10 @@ void sr_destroy(sr_context *ctx);
 void sr_set_host(sr_context *ctx, const sr_host_interface *host);
 sr_result sr_process_rdp_list(sr_context *ctx);
 
-/* Render any commands buffered since the last flush. SYNC_FULL flushes
- * automatically; callers that read rendered output without issuing a SYNC_FULL
- * (tests, benchmarks) must call this first. */
+/* Submit buffered commands and wait for all queued rendering. SYNC_FULL does
+ * this before raising the host interrupt. With threading enabled, complete
+ * chunks may execute before this call; callers reading output must still wait
+ * for completion. VI captures its input independently and does not call this. */
 void sr_flush(sr_context *ctx);
 
 /*

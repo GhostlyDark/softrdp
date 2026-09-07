@@ -142,6 +142,8 @@ SCALED_SRCS := \
 # and the thread pool, which is process-wide and has no scale dependency.
 SHARED_CORE_SRCS := \
 	src/core/sr_dispatch.c \
+	src/core/sr_threads_vi.c \
+	src/core/sr_async.c \
 	$(PLATFORM_SRCS)
 
 PJ64_SRCS := \
