@@ -44,17 +44,8 @@ typedef struct sr_host_interface {
      * only be built for one scale.
      */
     uint32_t scale;
-    /*
-     * Replay batches on a persistent asynchronous executor and scanline pool,
-     * using one worker per physical core. False builds the
-     * pool one worker wide, which is the same shape a single-core machine
-     * produces - not a second code path.
-     *
-     * Read when the pool is first built. The pool is process-wide and its width
-     * is fixed once created, so changing it means calling sr_threads_shutdown
-     * before the next context runs; the plugins do that at RomClosed.
-     */
-    bool threaded;
+
+    uint32_t workers;
     uint8_t *rdram;
     uint32_t rdram_size;
     uint8_t *dmem;

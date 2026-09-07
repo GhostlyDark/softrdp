@@ -375,7 +375,7 @@ static bool tmem_load_needs_flush(const sr_context *ctx)
  * than a second code path, so every configuration runs the same dispatch. */
 static uint32_t replay_worker_count(const sr_context *ctx)
 {
-    if (!ctx->host.threaded) return 1u;
+    if (ctx->worker_count <= 1u) return 1u;
     /* At most one worker per physical core. Hyperthread siblings share the cache and
      * the vector units the span loops lean on, and every worker additionally
      * replays the whole batch's setup work, so pairing workers onto one core
@@ -805,7 +805,7 @@ sr_context *sr_create(const sr_host_interface *host)
     sr_context *ctx = (sr_context *)(((uintptr_t)allocation + alignment - 1u) &
                                     ~(uintptr_t)(alignment - 1u));
     ctx->allocation = allocation;
-    ctx->batch_target_words = 65536u;
+    ctx->batch_target_words = 8192u;
 
     sr_set_host(ctx, host);
     rdp_state_init(&ctx->rdp);
@@ -816,7 +816,7 @@ sr_context *sr_create(const sr_host_interface *host)
     if (g_live_contexts == 0u)
         fragment_profile_reset();
     g_live_contexts++;
-    if (host && host->threaded) ctx->executor = sr_async_create();
+    if (ctx->worker_count > 1u) ctx->executor = sr_async_create();
     return ctx;
 }
 
@@ -835,8 +835,8 @@ void sr_flush(sr_context *ctx)
 #endif
     if (ctx->epoch_words) {
         uint64_t target = (ctx->epoch_words + 2u) / 3u;
-        ctx->batch_target_words = target < 32768u ? 32768u :
-                                  target > UINT32_MAX ? UINT32_MAX : (uint32_t)target;
+        ctx->batch_target_words = target < 8192u ? 8192u :
+                                  target > 32768u ? 32768u : (uint32_t)target;
         ctx->epoch_words = 0;
     }
     ctx->epoch_batches = 0;
@@ -889,7 +889,7 @@ void sr_set_host(sr_context *ctx, const sr_host_interface *host)
     }
 
     sr_memory_init(&ctx->memory, &ctx->host);
-    ctx->worker_count = ctx->host.threaded ? sr_threads_physical_cores() : 1u;
+    ctx->worker_count = sr_resolve_worker_count(ctx->host.workers);
 #if SOFTRDP_SCALE > 1
     ctx->prepared_count = 0;
 #endif
@@ -994,7 +994,7 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
         ctx->cmd_words_loaded = 0;
 
         /* Only a few coarse jobs per epoch; serial replay has no storage cuts.
-         * Adapt to the previous epoch, keeping a 128 KiB minimum job size. */
+         * Adapt to the previous epoch, keeping a 32 KiB minimum job size. */
         if (ctx->executor && ctx->epoch_batches < 2u &&
             ctx->cmd_buffer_words >= ctx->batch_target_words)
             cmdbuf_flush(ctx);
@@ -1106,7 +1106,7 @@ sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out)
 
     sr_result result = vi_execute_scanout_threaded(&ctx->vi_plan,
                                                   &ctx->memory,
-                                                  out, ctx->host.threaded);
+                                                  out, ctx->worker_count > 1u);
     ctx->vi_frame_count++;
 
     return result;

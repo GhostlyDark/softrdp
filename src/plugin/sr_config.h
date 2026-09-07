@@ -16,6 +16,7 @@
  */
 
 #include "../core/sr_scale.h"
+#include "../core/sr_threads.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -29,31 +30,26 @@
  * when it offers per-plugin settings.
  */
 #define SR_CONFIG_M64P_SECTION "Video-SoftRDP"
-#define SR_CONFIG_KEY_THREADED "Threaded"
+#define SR_CONFIG_KEY_WORKERS "Workers"
 #define SR_CONFIG_KEY_SCALE "Scale"
 
-#define SR_CONFIG_DESC_THREADED \
-    "Render across all physical cores. False renders on one thread."
+#define SR_CONFIG_DESC_WORKERS \
+    "Rendering worker threads: 0 = auto, 1 = single-threaded, 2+ = fixed core count (up to 12)."
 #define SR_CONFIG_DESC_SCALE \
     "Internal resolution: 1 = native, 2 = 2x per axis (4x the pixels)."
 
-/*
- * The build's SOFTRDP_SCALE is the default rather than a hard 1, so building
- * with SOFTRDP_SCALE=2 still means something now that both scales are always
- * compiled in. A stock build defaults to 1.
- */
-#define SR_CONFIG_DEFAULT_THREADED true
+#define SR_CONFIG_DEFAULT_WORKERS 0u
 #define SR_CONFIG_DEFAULT_SCALE ((uint32_t)SOFTRDP_SCALE)
 
 typedef struct sr_plugin_config {
-    bool threaded;
+    uint32_t workers;
     uint32_t scale;
 } sr_plugin_config;
 
 static inline sr_plugin_config sr_config_defaults(void)
 {
     const sr_plugin_config config = {
-        .threaded = SR_CONFIG_DEFAULT_THREADED,
+        .workers = SR_CONFIG_DEFAULT_WORKERS,
         .scale = SR_CONFIG_DEFAULT_SCALE
     };
     return config;
@@ -68,6 +64,13 @@ static inline uint32_t sr_config_clamp_scale(long value)
 {
     if (value < 1) return 1u;
     if (value > SR_SCALE_MAX) return (uint32_t)SR_SCALE_MAX;
+    return (uint32_t)value;
+}
+
+static inline uint32_t sr_config_clamp_workers(long value)
+{
+    if (value < 0) return 0u;
+    if (value > (long)SR_THREADS_MAX) return SR_THREADS_MAX;
     return (uint32_t)value;
 }
 

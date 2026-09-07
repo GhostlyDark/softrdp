@@ -26,7 +26,7 @@ static GFX_INFO g_gfx;
  * defaults stand in until then, so a missing or unreadable file still runs.
  */
 static uint32_t g_scale = SR_CONFIG_DEFAULT_SCALE;
-static bool g_threaded = SR_CONFIG_DEFAULT_THREADED;
+static uint32_t g_workers = SR_CONFIG_DEFAULT_WORKERS;
 static sr_context *g_context;
 static sr_present g_present;
 static sr_rgba8 *g_frame_pixels;
@@ -204,7 +204,7 @@ static sr_host_interface make_host_interface(GFX_INFO *gfx)
     memset(&host, 0, sizeof(host));
 
     host.scale = g_scale;
-    host.threaded = g_threaded;
+    host.workers = g_workers;
     host.rdram = gfx->RDRAM;
 #ifdef _WIN32
     {
@@ -324,28 +324,34 @@ static void config_path(char *out, size_t size)
 static void load_config(void)
 {
     const sr_plugin_config defaults = sr_config_defaults();
-    g_threaded = defaults.threaded;
+    g_workers = defaults.workers;
     g_scale = defaults.scale;
 
     char path[MAX_PATH];
     config_path(path, sizeof(path));
     if (path[0] == '\0') return;
 
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+    int workers_val = GetPrivateProfileIntA(SR_CONFIG_SECTION, SR_CONFIG_KEY_WORKERS,
+                                           -1, path);
+    if (workers_val < 0) {
         char value[16];
-        sprintf(value, "%u", defaults.threaded ? 1u : 0u);
-        WritePrivateProfileStringA(SR_CONFIG_SECTION, SR_CONFIG_KEY_THREADED,
+        sprintf(value, "%u", defaults.workers);
+        WritePrivateProfileStringA(SR_CONFIG_SECTION, SR_CONFIG_KEY_WORKERS,
                                    value, path);
+        workers_val = (int)defaults.workers;
+    }
+    g_workers = sr_config_clamp_workers(workers_val);
+
+    int scale_val = GetPrivateProfileIntA(SR_CONFIG_SECTION, SR_CONFIG_KEY_SCALE,
+                                          -1, path);
+    if (scale_val < 0) {
+        char value[16];
         sprintf(value, "%u", defaults.scale);
         WritePrivateProfileStringA(SR_CONFIG_SECTION, SR_CONFIG_KEY_SCALE,
                                    value, path);
+        scale_val = (int)defaults.scale;
     }
-
-    g_threaded = GetPrivateProfileIntA(SR_CONFIG_SECTION, SR_CONFIG_KEY_THREADED,
-                                       defaults.threaded ? 1 : 0, path) != 0;
-    g_scale = sr_config_clamp_scale(
-        GetPrivateProfileIntA(SR_CONFIG_SECTION, SR_CONFIG_KEY_SCALE,
-                              (INT)defaults.scale, path));
+    g_scale = sr_config_clamp_scale(scale_val);
 }
 
 static bool start_runtime(void)
@@ -366,8 +372,7 @@ static bool start_runtime(void)
     ensure_window_size(g_gfx.hWnd);
 
     pj64_log_open();
-    pj64_log_printf("config scale=%ux threaded=%s", g_scale,
-                      g_threaded ? "on" : "off");
+    pj64_log_printf("config scale=%ux workers=%u", g_scale, g_workers);
     pj64_log_printf("RomOpen/start_runtime hwnd=%p swapped=%d rdram=%p dmem=%p",
                       (void *)g_gfx.hWnd,
                       g_gfx.MemoryBswaped ? 1 : 0,

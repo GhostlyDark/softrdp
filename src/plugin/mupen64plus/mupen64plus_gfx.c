@@ -65,7 +65,7 @@ static GFX_INFO g_gfx;
  * then, so a core too old to expose the config API still runs.
  */
 static uint32_t g_scale = SR_CONFIG_DEFAULT_SCALE;
-static bool g_threaded = SR_CONFIG_DEFAULT_THREADED;
+static uint32_t g_workers = SR_CONFIG_DEFAULT_WORKERS;
 static sr_context *g_context = NULL;
 static sr_present g_present;
 
@@ -187,12 +187,12 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle _CoreLibHandle, void *Co
      * quietly never appear are the hard case to diagnose.
      */
     m64p_handle configSoftRDP = NULL;
-    if (ConfigOpenSection && ConfigSetDefaultBool && ConfigSetDefaultInt &&
+    if (ConfigOpenSection && ConfigSetDefaultInt &&
         ConfigSaveSection &&
         ConfigOpenSection(SR_CONFIG_M64P_SECTION, &configSoftRDP) == M64ERR_SUCCESS) {
-        ConfigSetDefaultBool(configSoftRDP, SR_CONFIG_KEY_THREADED,
-                             SR_CONFIG_DEFAULT_THREADED ? 1 : 0,
-                             SR_CONFIG_DESC_THREADED);
+        ConfigSetDefaultInt(configSoftRDP, SR_CONFIG_KEY_WORKERS,
+                            (int)SR_CONFIG_DEFAULT_WORKERS,
+                            SR_CONFIG_DESC_WORKERS);
         ConfigSetDefaultInt(configSoftRDP, SR_CONFIG_KEY_SCALE,
                             (int)SR_CONFIG_DEFAULT_SCALE, SR_CONFIG_DESC_SCALE);
         ConfigSaveSection(SR_CONFIG_M64P_SECTION);
@@ -313,14 +313,15 @@ EXPORT int CALL RomOpen(void)
     m64p_handle configSoftRDP = NULL;
     if (ConfigOpenSection &&
         ConfigOpenSection(SR_CONFIG_M64P_SECTION, &configSoftRDP) == M64ERR_SUCCESS) {
-        if (ConfigGetParamBool)
-            g_threaded = ConfigGetParamBool(configSoftRDP, SR_CONFIG_KEY_THREADED) != 0;
-        if (ConfigGetParamInt)
+        if (ConfigGetParamInt) {
+            g_workers = sr_config_clamp_workers(
+                ConfigGetParamInt(configSoftRDP, SR_CONFIG_KEY_WORKERS));
             g_scale = sr_config_clamp_scale(
                 ConfigGetParamInt(configSoftRDP, SR_CONFIG_KEY_SCALE));
+        }
     }
-    msg_log(M64MSG_INFO, "SoftRDP: scale %ux, threaded %s",
-            g_scale, g_threaded ? "on" : "off");
+    msg_log(M64MSG_INFO, "SoftRDP: scale %ux, workers %u",
+            g_scale, g_workers);
 
     if (CoreVideo_Init() != M64ERR_SUCCESS) {
         msg_log(M64MSG_ERROR, "SoftRDP: VidExt_Init failed.");
@@ -343,7 +344,7 @@ EXPORT int CALL RomOpen(void)
     sr_host_interface host;
     memset(&host, 0, sizeof(host));
     host.scale = g_scale;
-    host.threaded = g_threaded;
+    host.workers = g_workers;
     host.rdram = g_gfx.RDRAM;
     
     uint32_t rdram_size = 0x800000;

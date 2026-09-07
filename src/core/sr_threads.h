@@ -70,4 +70,23 @@ void sr_threads_shutdown(void);
 void sr_threads_run(void (*fn)(void *ctx, uint32_t id, uint32_t count),
                     void *ctx);
 
+/* Resolve a configured worker count:
+ * 0 = auto (1 on single-core, 2 on dual-core, physical cores - 1 up to max 6 on higher counts).
+ * 1 = single-threaded serial execution (replaces threaded=0).
+ * 2+ = specifically set worker count (clamped to SR_THREADS_MAX). */
+static inline uint32_t sr_resolve_worker_count(uint32_t config_workers)
+{
+    if (config_workers == 1u) {
+        return 1u;
+    }
+    if (config_workers == 0u) {
+        const uint32_t cores = sr_threads_physical_cores();
+        if (cores <= 1u) return 1u;
+        if (cores == 2u) return 2u;
+        const uint32_t count = cores - 1u;
+        return count > 6u ? 6u : count;
+    }
+    return config_workers > SR_THREADS_MAX ? SR_THREADS_MAX : config_workers;
+}
+
 #endif
