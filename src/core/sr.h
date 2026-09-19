@@ -3,7 +3,6 @@
 
 #include "sr_defs.h"
 #include "sr_host.h"
-#include "fragment_profile.h"
 #include <stddef.h>
 
 typedef struct sr_context sr_context;
@@ -14,6 +13,8 @@ typedef struct sr_vi_frame_info {
     uint32_t display_width;
     uint32_t display_height;
     bool display;
+    bool interlaced;
+    bool field;
     /* Frame not renderable this refresh but not a genuine blank: the presenter
      * should hold the previous frame instead of showing black. */
     bool hold;
@@ -70,7 +71,6 @@ typedef struct sr_debug_stats {
     uint32_t scanout_state;
     uint32_t scanout_width;
     uint32_t scanout_height;
-    sr_fragment_profile fragment_profile;
     uint32_t submitted_batches;
 } sr_debug_stats;
 
@@ -94,6 +94,22 @@ void sr_flush(sr_context *ctx);
 uint32_t sr_debug_read_sample(const sr_context *ctx, uint32_t address,
                               uint32_t sample);
 sr_result sr_get_vi_frame_info(sr_context *ctx, sr_vi_frame_info *info);
+
+/*
+ * Mid-frame H_START/X_SCALE writes for the next scanout. From each entry's
+ * vi_line on (V_START units: the first active line is VI_V_OFFSET_*, two per
+ * output line), its values replace the H_START and X_SCALE registers until the
+ * next entry. Entries in line order, at most 32. The table applies to one
+ * scanout: sr_update_screen clears it.
+ */
+typedef struct sr_vi_scanline_regs {
+    uint32_t vi_line;
+    uint32_t h_start;
+    uint32_t x_scale;
+} sr_vi_scanline_regs;
+sr_result sr_set_vi_scanline_registers(sr_context *ctx,
+                                       const sr_vi_scanline_regs *regs,
+                                       uint32_t count);
 sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out);
 sr_debug_stats sr_get_debug_stats(const sr_context *ctx);
 

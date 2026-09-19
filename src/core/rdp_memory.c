@@ -5,7 +5,7 @@
  * Copyright (c) 2020 Themaister
  * Used under the MIT License
  */
- 
+
 #include "rdp_memory.h"
 
 #include <stdlib.h>
@@ -22,12 +22,21 @@ void sr_memory_init(sr_memory *mem, const sr_host_interface *host)
      * per-pixel accessors need no bounds check of their own. Reallocated only
      * when the host hands us a differently sized RDRAM. */
     const uint32_t needed = mem->rdram_size >> 1;
-    if (needed != mem->hidden_size) {
-        free(mem->hidden);
+    const bool borrow_hidden = host && host->hidden_rdram &&
+                               host->hidden_rdram_size >= needed;
+    if (borrow_hidden) {
+        if (mem->hidden_owned) free(mem->hidden);
+        mem->hidden = host->hidden_rdram;
+        mem->hidden_size = needed;
+        mem->hidden_owned = false;
+    } else if (!mem->hidden_owned || needed != mem->hidden_size) {
+        if (mem->hidden_owned) free(mem->hidden);
         mem->hidden = needed ? (uint8_t *)malloc(needed) : NULL;
         mem->hidden_size = mem->hidden ? needed : 0u;
+        mem->hidden_owned = mem->hidden != NULL;
+        if (mem->hidden) memset(mem->hidden, SR_HIDDEN_CLEAN, mem->hidden_size);
     }
-    if (mem->hidden) memset(mem->hidden, SR_HIDDEN_CLEAN, mem->hidden_size);
+    memset(mem->copy_hidden_latch, 0, sizeof(mem->copy_hidden_latch));
 
 #if SOFTRDP_SCALE > 1
     /* One extra copy of RDRAM per sample beyond the first. Sized off the same
@@ -70,9 +79,10 @@ void sr_memory_init(sr_memory *mem, const sr_host_interface *host)
 void sr_memory_release(sr_memory *mem)
 {
     if (!mem) return;
-    free(mem->hidden);
+    if (mem->hidden_owned) free(mem->hidden);
     mem->hidden = NULL;
     mem->hidden_size = 0u;
+    mem->hidden_owned = false;
 #if SOFTRDP_SCALE > 1
     free(mem->sample_pixels);
     mem->sample_pixels = NULL;

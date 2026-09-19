@@ -15,7 +15,7 @@
 /* Hard upper bound on workers, whatever the machine reports. Also sizes the
  * per-worker replica arrays in sr.c, so raising it costs memory in every
  * renderer context. Past roughly this width the batch replay each worker
- * duplicates (texture loads, primitive compiles, edge walking over every
+ * duplicates (texture loads, primitive compiles, edge stepping over every
  * scanline) outweighs what another core adds. */
 #define SR_THREADS_MAX 12u
 

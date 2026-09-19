@@ -27,6 +27,11 @@ typedef struct sr_memory {
     uint8_t *dmem;
     uint8_t *hidden;
     uint32_t hidden_size;
+    bool hidden_owned;
+    /* The byte-write interface retains the last committed hidden pair for
+     * each phase of its eight-word rotation. Partial 8-bit framebuffer writes
+     * consume this state even though the visible byte is otherwise independent. */
+    uint8_t copy_hidden_latch[SR_SCALE_SAMPLES][8];
 #if SOFTRDP_SCALE > 1
     /*
      * Samples 1..SR_SCALE_SAMPLES-1 of every pixel, as whole extra copies of
@@ -196,7 +201,7 @@ static inline bool sr_memory_write_be32(sr_memory *mem, uint32_t addr, uint32_t 
     return true;
 }
 
-/* For addresses already wrapped by mask_addr() during packet setup. */
+/* For addresses already wrapped by mask_addr(). */
 static inline uint8_t sr_memory_read_u8_fast(const sr_memory *mem, uint32_t addr)
 {
     return mem->rdram[addr ^ 3u];

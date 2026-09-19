@@ -92,6 +92,8 @@ typedef struct rdp_set_mask_image_cmd {
 
 typedef struct rdp_set_scissor_cmd {
     uint16_t x0, y0, x1, y1;
+    bool field;
+    bool keep_odd;
 } rdp_set_scissor_cmd;
 
 typedef struct rdp_set_tile_cmd {
@@ -179,6 +181,12 @@ typedef struct rdp_command {
 } rdp_command;
 
 uint8_t rdp_command_word_count(rdp_command_id id);
+void rdp_combiner_decode(rdp_combiner_program *program, uint32_t w0, uint32_t w1);
+void rdp_combiner_make_passthrough(rdp_combiner_program *program,
+                                   rdp_combiner_source rgb,
+                                   rdp_combiner_source alpha);
+void rdp_blender_decode(rdp_blender_program *program, uint32_t w1);
+
 bool rdp_command_is_draw(rdp_command_id id);
 const char *rdp_command_name(rdp_command_id id);
 sr_result rdp_decode_command(rdp_command *cmd);

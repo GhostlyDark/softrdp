@@ -87,6 +87,8 @@ typedef struct rdp_other_modes {
     uint8_t z_mode;
     uint8_t rgb_dither;
     uint8_t alpha_dither;
+    /* Stalls the command processor per primitive (raster_submit_fill_rectangle). */
+    bool atomic_prim;
 } rdp_other_modes;
 
 typedef enum rdp_combiner_source {
@@ -131,28 +133,6 @@ typedef struct rdp_combiner_program {
     uint8_t input_mask;
 } rdp_combiner_program;
 
-/* Effective packet operations compiled from one- or two-cycle mux programs.
- * They are independent of the fragment finisher, so every recognized combiner
- * continues to compose with every framebuffer/blender path. */
-typedef enum rdp_combiner_operation {
-    RDP_COMBINER_OP_GENERIC = 0,
-    /* RGB = texel0 * shade; alpha = shade alpha. */
-    RDP_COMBINER_OP_TEXEL0_SHADE_RGB_SHADE_ALPHA,
-    /* RGBA = texel0 * shade. */
-    RDP_COMBINER_OP_TEXEL0_SHADE_RGBA,
-    /* RGBA = texel0. */
-    RDP_COMBINER_OP_TEXEL0_PASSTHROUGH,
-    /* LOD-interpolate texel RGB, take texel1 alpha, then shade RGB/alpha. */
-    RDP_COMBINER_OP_TEXEL01_LOD_RGB_SHADE,
-    /* Primitive-white texel RGB/alpha modulation; cycle 1 is identity. */
-    RDP_COMBINER_OP_TEXEL0_PRIMITIVE_WHITE_TEXEL1_ALPHA,
-    /* RGB = texel0 * shade; both combiner alpha outputs are zero. */
-    RDP_COMBINER_OP_TEXEL0_SHADE_RGB_ZERO_ALPHA,
-    /* Constant-refined forms that remove the interpolation multiplies. */
-    RDP_COMBINER_OP_TEXEL01_ENV_HALF_SHADE_RGB,
-    RDP_COMBINER_OP_TEXEL01_PRIMITIVE_ALPHA_255
-} rdp_combiner_operation;
-
 typedef struct rdp_blender_cycle {
     uint8_t color_a, factor_a, color_b, factor_b;
 } rdp_blender_cycle;
@@ -189,6 +169,16 @@ typedef struct rdp_tile_bounds {
     uint32_t th;
 } rdp_tile_bounds;
 
+/* Two rows of up to 33 pixels at up to 2x2 samples. */
+#define RDP_RECT_STALE_MAX 264u
+
+typedef struct rdp_rect_stale {
+    uint32_t words[2];
+    uint32_t count;
+    bool valid;
+    uint16_t pre[RDP_RECT_STALE_MAX];
+} rdp_rect_stale;
+
 typedef struct rdp_state {
     rdp_image color_image;
     rdp_image texture_image;
@@ -206,6 +196,8 @@ typedef struct rdp_state {
     uint16_t scissor_y0;
     uint16_t scissor_x1;
     uint16_t scissor_y1;
+    bool scissor_field;
+    bool scissor_keep_odd;
     rdp_other_modes other_modes;
     rdp_combiner_program combiner;
     rdp_blender_program blender;
@@ -227,6 +219,13 @@ typedef struct rdp_state {
      * renders every scanline (single-threaded). Set per worker before replay. */
     uint32_t worker_offset;
     uint32_t worker_stride;
+    /* Chroma key: SET_KEY_R/GB's 12-bit widths and SET_OTHER_MODES bit 8. */
+    uint16_t key_width[3];
+    bool key_enable;
+    /* Span-buffer stale read (raster_submit_fill_rectangle): the last eligible
+     * Fill_Rect's command words and the framebuffer samples this worker drew
+     * for it, as they were before it ran. Any other command clears it. */
+    rdp_rect_stale rect_stale;
 } rdp_state;
 
 /*
@@ -255,10 +254,17 @@ static inline uint16_t rdp_pixel_noise(uint32_t x, uint32_t y, uint32_t primitiv
 }
 
 /* Draw-local snapshots consumed by individual software pipeline stages. */
+/* A colour image's stored layout where it differs from its size alone: 16bpp IA
+ * keeps intensity and coverage, not RGBA5551. */
+#define RDP_STORE_IA16 ((rdp_texture_size)4)
+
 typedef struct rdp_framebuffer_state {
     rdp_image color_image;
     uint32_t fill_color;
     uint8_t bytes_per_pixel;
+    /* color_image.size, or RDP_STORE_IA16: the layout pixel writes and reads
+     * use, decided once per draw. */
+    rdp_texture_size store_size;
 } rdp_framebuffer_state;
 
 typedef enum rdp_sampler_class {
@@ -270,27 +276,34 @@ typedef enum rdp_sampler_class {
     RDP_SAMPLER_CI8_TLUT_BILERP,
     RDP_SAMPLER_I8_BILERP,
     RDP_SAMPLER_IA8_BILERP,
-    RDP_SAMPLER_CI4_TLUT_POINT
+    /* Point-sampled 4/8bpp through the palette, any non-YUV format. */
+    RDP_SAMPLER_TLUT_POINT,
+    RDP_SAMPLER_IA16_BILERP,
+    /* Paletted, with every tap reading its own TMEM bank's palette copy:
+     * the copies of an entry the draw may index differ. */
+    RDP_SAMPLER_TLUT_BANKS
 } rdp_sampler_class;
 
-/* Texture-state operation selected once when the primitive is compiled. */
-typedef enum rdp_sampler_operation {
-    RDP_SAMPLER_OP_GENERIC = 0,
-    RDP_SAMPLER_OP_RGBA16_POINT,
-    RDP_SAMPLER_OP_RGBA16_BILERP,
-    RDP_SAMPLER_OP_I4_BILERP,
-    RDP_SAMPLER_OP_CI4_TLUT_BILERP,
-    RDP_SAMPLER_OP_CI8_TLUT_BILERP,
-    RDP_SAMPLER_OP_I8_BILERP,
-    RDP_SAMPLER_OP_IA8_BILERP,
-    RDP_SAMPLER_OP_I4_BILERP_MASK_WRAP,
-    RDP_SAMPLER_OP_I8_BILERP_MASK_WRAP,
-    RDP_SAMPLER_OP_IA8_BILERP_MASK_WRAP,
-    RDP_SAMPLER_OP_RGBA16_BILERP_MASK_WRAP,
-    RDP_SAMPLER_OP_CI4_TLUT_BILERP_MASK_WRAP,
-    RDP_SAMPLER_OP_CI4_TLUT_POINT,
-    RDP_SAMPLER_OP_RGBA16_BILERP_SINGLE_ROW
-} rdp_sampler_operation;
+/* One texture axis reduced to what the samplers need per tap; built by
+ * tmem_compile_axes from the tile, bounds and extent. */
+typedef struct rdp_texture_axis {
+    int32_t origin;
+    int32_t clamp_limit;
+    int32_t clamp_offset;
+    uint32_t extent;
+    int32_t repeat;
+    int32_t mirror_bit;
+    int32_t mirror_fold;
+    uint8_t shift;
+    bool clamp;
+} rdp_texture_axis;
+
+/* What the texture unit hands the combiner, decided per draw. */
+typedef enum rdp_texel_output {
+    RDP_TEXEL_PLAIN = 0,  /* the fetched eight bits, unchanged */
+    RDP_TEXEL_YUV,        /* raw YUV: U and V are signed */
+    RDP_TEXEL_CONVERT     /* bi_lerp clear: the K0-K3 colour conversion */
+} rdp_texel_output;
 
 typedef struct rdp_texture_sample_state {
     rdp_tile tile;
@@ -300,10 +313,6 @@ typedef struct rdp_texture_sample_state {
     uint16_t stride;
     uint8_t tile_index;
     rdp_sampler_class sampler_class;
-    rdp_sampler_operation sampler_operation;
-    /* Precomputed power-of-two coordinate masks for MASK_WRAP operations. */
-    uint16_t wrap_mask_s;
-    uint16_t wrap_mask_t;
     bool perspective;
     bool tlut_enable;
     bool tlut_ia;
@@ -312,12 +321,16 @@ typedef struct rdp_texture_sample_state {
     bool sample_quad;
     bool mid_texel;
     bool convert_one;
-    /* Fixed conversion for non-YUV samples with bi_lerp clear. */
-    bool convert_enable;
+    /* An rdp_texel_output, stored in the byte the per-pixel struct has room for. */
+    uint8_t texel_output;
     int32_t convert_k0_tf;
     int32_t convert_k1_tf;
     int32_t convert_k2_tf;
     int32_t convert_k3_tf;
+    /* S and T. Valid only when axes_ready; a hand-built state without them
+     * takes the reference path. */
+    rdp_texture_axis axis[2];
+    bool axes_ready;
 } rdp_texture_sample_state;
 
 typedef struct rdp_depth_state {
@@ -325,41 +338,47 @@ typedef struct rdp_depth_state {
     uint16_t primitive_depth;
     uint16_t primitive_delta_z;
     uint16_t pixel_delta;
-    /* Index of pixel_delta's highest set bit - the hardware's dzpixenc. Bits
+    /* Index of pixel_delta's highest set bit: the encoded delta Z. Bits
      * 3:2 are stored in the depth halfword's low bits, bits 1:0 in the hidden
      * plane. Compiled per primitive because it is one per draw, not per pixel. */
     uint8_t delta_exponent;
+    /* The blender's memory-alpha factor shifts without a depth compare, A in
+     * bits 3:0 and B in bits 7:4. A compare replaces them per pixel. */
+    uint8_t blend_shift;
+    /* Whether an evaluated blender cycle uses memory alpha as its B factor,
+     * the only case in which the shifts matter. */
+    bool blend_shift_live;
     uint8_t mode;
     bool compare;
     bool update;
     bool source_primitive;
 } rdp_depth_state;
 
-typedef struct rdp_color_pipeline_state {
+typedef struct rdp_combine_state {
     rdp_combiner_program program;
-    rdp_combiner_operation operation;
     rdp_color primitive_color;
     rdp_color environment_color;
     rdp_color key_center;
     rdp_color key_scale;
+    /* Chroma keying in the final cycle (stage_chroma_key). */
+    uint16_t key_width[3];
+    bool key_enable;
     rdp_cycle_type cycle_type;
     bool two_cycle;
     uint8_t primitive_lod_fraction;
     bool needs_texel0;
     bool needs_texel1;
-    /* Cycle 1 of the two-cycle combiner takes TEXEL1 from the next pixel's
-     * tile-0 sample rather than this pixel's. Set only when cycle 1 actually
-     * references TEXEL1, so every other primitive keeps the old lane index. */
+    /* The final combiner cycle reads TEXEL1, which the pipeline delivers as the
+     * next pixel's tile-0 sample. */
     bool next_texel;
-    bool needs_shade;
     bool needs_lod_fraction;
     /* Covers every consumer of the per-pixel hash, not just the combiner input:
-     * the dither modes in the fragment stage read the same value. */
+     * the dither modes of the alpha and write stages read the same value. */
     bool needs_noise;
     int32_t convert_k4;
     int32_t convert_k5;
     uint32_t primitive_counter;
-} rdp_color_pipeline_state;
+} rdp_combine_state;
 
 typedef struct rdp_blend_state {
     rdp_blender_program program;
@@ -385,6 +404,9 @@ typedef struct rdp_fragment_state {
     uint8_t coverage_dest;
     uint8_t rgb_dither;
     uint8_t alpha_dither;
+    /* Right shift of the row before it indexes the dither matrix: 1 under an
+     * interlaced (field) scissor, which dithers on row bits [2:1]. */
+    uint8_t dither_y_shift;
 } rdp_fragment_state;
 
 static inline uint8_t expand_5_to_8(uint32_t value)
@@ -398,12 +420,12 @@ static inline uint8_t shrink_8_to_5(uint8_t value)
     return (uint8_t)(value >> 3);
 }
 
-static inline rdp_color pipeline_rgba5551_to_color(uint16_t value)
+static inline rdp_color rdp_color_from_rgba5551(uint16_t value)
 {
     return (rdp_color){ expand_5_to_8(value >> 11), expand_5_to_8(value >> 6), expand_5_to_8(value >> 1), (value & 1u) ? 255u : 0u };
 }
 
-static inline uint16_t pipeline_color_to_rgba5551(rdp_color color)
+static inline uint16_t rdp_color_to_rgba5551(rdp_color color)
 {
     return (uint16_t)(((uint16_t)shrink_8_to_5(color.r) << 11) |
                       ((uint16_t)shrink_8_to_5(color.g) << 6) |
@@ -411,7 +433,7 @@ static inline uint16_t pipeline_color_to_rgba5551(rdp_color color)
                       (color.a >= 128 ? 1u : 0u));
 }
 
-static inline uint32_t pipeline_color_to_rgba8888(rdp_color color)
+static inline uint32_t rdp_color_to_rgba8888(rdp_color color)
 {
     return ((uint32_t)color.r << 24) | ((uint32_t)color.g << 16) | ((uint32_t)color.b << 8) | (uint32_t)color.a;
 }

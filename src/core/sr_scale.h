@@ -71,7 +71,7 @@
 #include <stdint.h>
 
 /*
- * Raster space is the scaled grid the edge walker and the span kernels work in:
+ * Raster space is the scaled grid rasterization and the span kernels work in:
  * x and y count 2x pixels at scale 2, hardware pixels at scale 1.
  *
  * A raster pixel maps to the frame buffer pixel that contains it.

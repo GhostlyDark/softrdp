@@ -1,14 +1,11 @@
-#include "pipeline.h"
-#include "combiner_fast.h"
-#include "fragment_fast.h"
-#include "sampler_fast.h"
+#include "primitive.h"
 
 #include "tmem.h"
 
 #include <stddef.h>
 #include <string.h>
 
-static uint8_t pipeline_combiner_cycle_mask(const rdp_combiner_cycle *cycle)
+static uint8_t combiner_cycle_mask(const rdp_combiner_cycle *cycle)
 {
     uint8_t mask = 0u;
     const uint8_t *sources = (const uint8_t *)cycle;
@@ -26,6 +23,15 @@ static uint8_t pipeline_combiner_cycle_mask(const rdp_combiner_cycle *cycle)
         }
     }
     return mask;
+}
+
+static uint16_t normalize_depth_delta(uint32_t value)
+{
+    if (value >= 0x8000u) return 0x8000u;
+    if (value == 0u) return 0u;
+    uint32_t normalized = 1u;
+    while (value >>= 1u) normalized <<= 1u;
+    return (uint16_t)normalized;
 }
 
 static uint16_t compile_depth_delta(const rdp_depth_state *depth,
@@ -52,10 +58,7 @@ static uint16_t compile_depth_delta(const rdp_depth_state *depth,
         if (value == 1u) return 3u;
         value <<= 1u;
     }
-    if (value == 0u) return 0u;
-    uint32_t normalized = 1u;
-    while (value >>= 1u) normalized <<= 1u;
-    return (uint16_t)normalized;
+    return normalize_depth_delta(value);
 }
 
 /* Both fields the depth stage needs, so the exponent's loop runs once per
@@ -65,12 +68,15 @@ static void compile_depth_delta_state(rdp_depth_state *depth,
 {
     const uint16_t value = compile_depth_delta(depth, triangle);
     depth->pixel_delta = value;
+    /* The stored delta exponent is that of the delta the comparison uses; a
+     * primitive delta is not rescaled first.*/
     uint32_t exponent = 0u;
     for (uint32_t bits = value; bits >>= 1u;) exponent++;
     depth->delta_exponent = (uint8_t)exponent;
+    depth->blend_shift = (uint8_t)((exponent < 11u ? 4u : 15u - exponent) << 4);
 }
 
-void pipeline_resolve_tile_bounds(const rdp_state *state,
+void primitive_tile_bounds(const rdp_state *state,
                                   const tmem_state *tmem,
                                   uint32_t tile_index,
                                   rdp_tile_bounds *bounds)
@@ -91,7 +97,7 @@ void pipeline_resolve_tile_bounds(const rdp_state *state,
     bounds->th = ((tile->th >> 2) - (tile->tl >> 2)) & 0x3ffu;
 }
 
-void pipeline_compile_framebuffer(rdp_framebuffer_state *framebuffer,
+void primitive_compile_framebuffer(rdp_framebuffer_state *framebuffer,
                                   const rdp_state *registers)
 {
     if (!framebuffer || !registers) {
@@ -102,10 +108,14 @@ void pipeline_compile_framebuffer(rdp_framebuffer_state *framebuffer,
     framebuffer->fill_color = registers->fill_color;
     framebuffer->bytes_per_pixel = registers->color_image.size == RDP_SIZE_32BPP ? 4u :
                                    registers->color_image.size == RDP_SIZE_16BPP ? 2u : 1u;
+    framebuffer->store_size =
+        registers->color_image.size == RDP_SIZE_16BPP &&
+        registers->color_image.format == RDP_FORMAT_IA
+        ? RDP_STORE_IA16 : registers->color_image.size;
     framebuffer->color_image.address &= ~(uint32_t)(framebuffer->bytes_per_pixel - 1u);
 }
 
-static void pipeline_compile_texture(rdp_texture_sample_state *texture,
+static void primitive_compile_texture(rdp_texture_sample_state *texture,
                                      const rdp_state *registers,
                                      const tmem_state *tmem,
                                      uint32_t tile_index,
@@ -120,20 +130,22 @@ static void pipeline_compile_texture(rdp_texture_sample_state *texture,
     /* TLUT lookup is a texture-unit property, not a rectangle special case.
      * CI16/IA16-style encodings use the upper fetched byte as their index. */
     texture->tlut_wide_index = texture->tlut_enable &&
-                               texture->tile.size == RDP_SIZE_16BPP;
+                               texture->tile.size >= RDP_SIZE_16BPP;
     texture->bilerp = second_cycle ? registers->other_modes.bilerp1
                                    : registers->other_modes.bilerp0;
     texture->sample_quad = registers->other_modes.sample_quad;
     texture->mid_texel = registers->other_modes.mid_texel;
     texture->convert_one = second_cycle && registers->other_modes.convert_one;
-    texture->convert_enable = texture->tile.format != RDP_FORMAT_YUV &&
-        !texture->bilerp && !texture->convert_one &&
-        registers->other_modes.cycle_type != RDP_CYCLE_COPY;
+    /* A cycle that does not spend its filter on bilerp converts instead, in
+     * every format; convert_one takes its input from the previous cycle. */
+    texture->texel_output = !texture->bilerp && !texture->convert_one
+        ? RDP_TEXEL_CONVERT
+        : texture->tile.format == RDP_FORMAT_YUV ? RDP_TEXEL_YUV : RDP_TEXEL_PLAIN;
     texture->convert_k0_tf = registers->convert_k0_tf;
     texture->convert_k1_tf = registers->convert_k1_tf;
     texture->convert_k2_tf = registers->convert_k2_tf;
     texture->convert_k3_tf = registers->convert_k3_tf;
-    pipeline_resolve_tile_bounds(registers, tmem, texture->tile_index, &texture->bounds);
+    primitive_tile_bounds(registers, tmem, texture->tile_index, &texture->bounds);
     uint32_t texture_width;
     uint32_t texture_height;
     uint32_t texture_stride;
@@ -153,14 +165,25 @@ static void pipeline_compile_texture(rdp_texture_sample_state *texture,
         texture->height = (uint16_t)texture_height;
         texture->stride = (uint16_t)texture_stride;
     }
-    if (texture->tile.format == RDP_FORMAT_RGBA &&
+    /* The other paletted samplers read one decoded copy of each entry, which
+     * is exact only while the copies the draw may index are identical. */
+    const bool tlut_banks = tmem && texture->tlut_enable &&
+        texture->tile.format != RDP_FORMAT_YUV &&
+        registers->other_modes.cycle_type != RDP_CYCLE_COPY &&
+        (texture->tile.size == RDP_SIZE_4BPP
+             ? ((tmem->palette_mixed >> (texture->tile.palette & 15u)) & 1u) != 0u
+             : tmem->palette_mixed != 0u);
+    if (tlut_banks) {
+        texture->sampler_class = RDP_SAMPLER_TLUT_BANKS;
+    } else if (texture->tile.format == RDP_FORMAT_RGBA &&
         texture->tile.size == RDP_SIZE_16BPP && !texture->tlut_enable) {
         texture->sampler_class = texture->bilerp && texture->sample_quad
             ? RDP_SAMPLER_RGBA16_BILERP : RDP_SAMPLER_RGBA16_POINT;
-    } else if (texture->bilerp && !texture->sample_quad &&
-               texture->tile.format == RDP_FORMAT_CI &&
-               texture->tile.size == RDP_SIZE_4BPP && texture->tlut_enable) {
-        texture->sampler_class = RDP_SAMPLER_CI4_TLUT_POINT;
+    } else if (!(texture->bilerp && texture->sample_quad) && texture->tlut_enable &&
+               texture->tile.format != RDP_FORMAT_YUV &&
+               (texture->tile.size == RDP_SIZE_4BPP ||
+                texture->tile.size == RDP_SIZE_8BPP)) {
+        texture->sampler_class = RDP_SAMPLER_TLUT_POINT;
     } else if (texture->bilerp && texture->sample_quad &&
                texture->tile.format == RDP_FORMAT_CI &&
                texture->tile.size == RDP_SIZE_4BPP && texture->tlut_enable) {
@@ -179,22 +202,21 @@ static void pipeline_compile_texture(rdp_texture_sample_state *texture,
     } else if (texture->bilerp && texture->sample_quad &&
                texture->tile.format == RDP_FORMAT_IA && texture->tile.size == RDP_SIZE_8BPP) {
         texture->sampler_class = RDP_SAMPLER_IA8_BILERP;
+    } else if (texture->bilerp && texture->sample_quad && !texture->tlut_enable &&
+               texture->tile.format == RDP_FORMAT_IA && texture->tile.size == RDP_SIZE_16BPP) {
+        texture->sampler_class = RDP_SAMPLER_IA16_BILERP;
     }
-
-    sampler_fast_compile(texture);
+    tmem_compile_axes(texture);
 }
 
-static void pipeline_compile_common(rdp_primitive_state *primitive,
+static void primitive_compile_common(rdp_primitive_state *primitive,
                                     const rdp_state *registers,
                                     const tmem_state *tmem,
                                     uint32_t tile_index)
 {
     memset(primitive, 0, offsetof(rdp_primitive_state, lod_textures));
-#if SOFTRDP_FRAGMENT_PROFILE
-    primitive->fragment_profile_worker = registers->worker_offset;
-#endif
-    pipeline_compile_framebuffer(&primitive->framebuffer, registers);
-    pipeline_compile_texture(&primitive->texture, registers, tmem, tile_index, false);
+    primitive_compile_framebuffer(&primitive->framebuffer, registers);
+    primitive_compile_texture(&primitive->texture, registers, tmem, tile_index, false);
     primitive->lod_base_tile = primitive->texture.tile_index;
     primitive->lod_min_level = registers->primitive_min_lod & 0x1fu;
     primitive->texture_lod = registers->other_modes.texture_lod;
@@ -212,17 +234,16 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
     primitive->color.environment_color = registers->environment_color;
     primitive->color.key_center = registers->key_center;
     primitive->color.key_scale = registers->key_scale;
+    primitive->color.key_enable = registers->key_enable;
+    for (uint32_t i = 0; i < 3u; i++)
+        primitive->color.key_width[i] = registers->key_width[i];
     primitive->color.cycle_type = registers->other_modes.cycle_type;
     primitive->color.two_cycle = registers->other_modes.cycle_type == RDP_CYCLE_2;
-    primitive->color.operation = rdp_combiner_compile_operation(
-        &primitive->color.program, primitive->color.two_cycle,
-        primitive->color.primitive_color,
-        primitive->color.environment_color.a);
     primitive->color.primitive_lod_fraction = registers->primitive_lod_fraction;
     const uint8_t cycle1_inputs =
-        pipeline_combiner_cycle_mask(&registers->combiner.cycle[1]);
+        combiner_cycle_mask(&registers->combiner.cycle[1]);
     const uint8_t cycle0_inputs = primitive->color.two_cycle
-        ? pipeline_combiner_cycle_mask(&registers->combiner.cycle[0]) : 0u;
+        ? combiner_cycle_mask(&registers->combiner.cycle[0]) : 0u;
     const uint8_t active_combiner_inputs = cycle0_inputs | cycle1_inputs;
     /* Match ParallelRDP's two-cycle model: cycle 1 promotes the physical
      * tile-1 sample to TEXEL0 and aliases TEXEL1 back to physical TEXEL0. */
@@ -238,20 +259,18 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
      * Cycle 1 of the two-cycle combiner does not read TEXEL1 from this pixel.
      * The hardware pipeline shifts the texel registers before evaluating it:
      * TEXEL0 takes the physical tile-1 sample of this pixel (modelled above)
-     * and TEXEL1 takes the physical tile-0 sample of the NEXT pixel. Because
-     * the packet stores texels pixel-minor, "next pixel" is one lane along and
-     * costs the same unaligned load, so this only needs a flag to select the
-     * index. It is deliberately not set for one-cycle mode, where the same
-     * shift exists but is a serial recurrence rather than a lane offset.
+     * and TEXEL1 takes the physical tile-0 sample of the NEXT pixel. One-cycle
+     * programs that read TEXEL1 see the same successor sample.
      */
-    primitive->color.next_texel = primitive->color.two_cycle &&
+    primitive->color.next_texel =
         (cycle1_inputs & RDP_COMBINER_INPUT_TEXEL1) != 0u;
-    primitive->color.needs_shade = (active_combiner_inputs & RDP_COMBINER_INPUT_SHADE) != 0;
+    if (primitive->color.next_texel)
+        primitive->color.needs_texel0 = true;
     primitive->color.needs_lod_fraction =
         (active_combiner_inputs & RDP_COMBINER_INPUT_LOD_FRACTION) != 0;
     primitive->texture_cycle1 = primitive->texture;
     if (primitive->color.two_cycle && primitive->color.needs_texel1)
-        pipeline_compile_texture(&primitive->texture_cycle1, registers, tmem,
+        primitive_compile_texture(&primitive->texture_cycle1, registers, tmem,
                                  (tile_index + 1u) & 7u, true);
     if (primitive->texture_cycle1.convert_one && primitive->color.needs_texel1)
         primitive->color.needs_texel0 = true;
@@ -263,7 +282,10 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
     primitive->fragment.blend.blend_color = registers->blend_color;
     primitive->fragment.blend.cycle_type = registers->other_modes.cycle_type;
     primitive->fragment.blend.force_blend = registers->other_modes.force_blend;
-    primitive->fragment.blend.image_read = registers->other_modes.image_read;
+    /* A 4bpp image reads back as black with full coverage - exactly the memory
+     * pixel an unread framebuffer supplies - so its draws never read. */
+    primitive->fragment.blend.image_read = registers->other_modes.image_read &&
+        registers->color_image.size != RDP_SIZE_4BPP;
     primitive->fragment.blend.alpha_compare = registers->other_modes.alpha_compare;
     primitive->fragment.blend.alpha_compare_dither = registers->other_modes.alpha_compare_dither;
     primitive->fragment.blend.cycle_count = registers->other_modes.cycle_type == RDP_CYCLE_2 ? 2u : 1u;
@@ -278,9 +300,12 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
     primitive->fragment.coverage_dest = registers->other_modes.coverage_dest;
     primitive->fragment.rgb_dither = registers->other_modes.rgb_dither;
     primitive->fragment.alpha_dither = registers->other_modes.alpha_dither;
+    /* An interlaced (field) scissor indexes the dither matrix with row bits
+     * [2:1] instead of [1:0]; noise dither keeps the real coordinates. */
+    primitive->fragment.dither_y_shift = registers->scissor_field ? 1u : 0u;
     /* Dither mode 2 is the noise mode for both channels, and a dithered alpha
      * compare draws its threshold from the same hash. Any of them makes the
-     * packet stage fill it; none of them leaves the field untouched. */
+     * kernel compute it. */
     primitive->color.needs_noise =
         (active_combiner_inputs & RDP_COMBINER_INPUT_NOISE) != 0u ||
         registers->other_modes.rgb_dither == 2u ||
@@ -290,76 +315,110 @@ static void pipeline_compile_common(rdp_primitive_state *primitive,
     primitive->tmem = tmem;
 }
 
-static void pipeline_compile_block_plan(rdp_primitive_state *primitive,
+/* Copy fetches do not apply the ordinary tile clamp, and a mask wider than 10
+ * bits acts as 10. An unmasked axis stays unmasked: a copy group's later
+ * members step past texel 1023 and address on into TMEM, which wraps. Keep
+ * this normalization in compilation so both copy renderers receive an
+ * already-specialized, immutable texture state. */
+static void primitive_compile_copy_texture(rdp_texture_sample_state *texture)
+{
+    if (!texture) return;
+    texture->tile.clamp_s = 0u;
+    texture->tile.clamp_t = 0u;
+    if (texture->tile.mask_s > 10u) texture->tile.mask_s = 10u;
+    if (texture->tile.mask_t > 10u) texture->tile.mask_t = 10u;
+    if (texture->tile.mask_s) texture->width = (uint16_t)(1u << texture->tile.mask_s);
+    if (texture->tile.mask_t) texture->height = (uint16_t)(1u << texture->tile.mask_t);
+    tmem_compile_axes(texture);
+}
+
+/* Whether a texture state needs the full texture unit: nine-bit texels, or a
+ * palette read per TMEM bank. */
+static bool texture_needs_full_unit(const rdp_texture_sample_state *texture)
+{
+    return texture->texel_output != RDP_TEXEL_PLAIN ||
+           texture->sampler_class == RDP_SAMPLER_TLUT_BANKS;
+}
+
+/* Whether any texture state the kernel may sample needs the full texture unit.
+ * lod_tiles counts the LOD tiles compiled from lod_base_tile on; the others
+ * hold whatever an earlier primitive left there. */
+static bool primitive_needs_full_unit(const rdp_primitive_state *primitive,
+                                      uint32_t lod_tiles)
+{
+    if (texture_needs_full_unit(&primitive->texture) ||
+        texture_needs_full_unit(&primitive->texture_cycle1))
+        return true;
+    for (uint32_t offset = 0; offset < lod_tiles; offset++) {
+        const uint32_t tile = (primitive->lod_base_tile + offset) & 7u;
+        if ((primitive->color.needs_texel0 &&
+             texture_needs_full_unit(&primitive->lod_textures[tile])) ||
+            (primitive->color.needs_texel1 &&
+             texture_needs_full_unit(&primitive->lod_textures_cycle1[tile])))
+            return true;
+    }
+    return false;
+}
+
+static void primitive_compile_plan(rdp_primitive_state *primitive,
                                         bool has_texture,
                                         bool has_shade,
-                                        bool has_depth)
+                                        bool has_depth,
+                                        uint32_t lod_tiles)
 {
-    rdp_block_plan *plan = &primitive->block_plan;
+    rdp_draw_plan *plan = &primitive->plan;
     const rdp_depth_state *depth = &primitive->fragment.depth;
     plan->stages = 0u;
-    plan->coordinates = primitive->texture.perspective
-        ? RDP_BLOCK_COORD_PERSPECTIVE : RDP_BLOCK_COORD_DIRECT;
-    plan->framebuffer = primitive->framebuffer.color_image.size == RDP_SIZE_32BPP
-        ? RDP_BLOCK_FRAMEBUFFER_32
-        : primitive->framebuffer.color_image.size == RDP_SIZE_16BPP
-            ? RDP_BLOCK_FRAMEBUFFER_16 : RDP_BLOCK_FRAMEBUFFER_8;
-    plan->depth = depth->compare
-        ? (depth->update ? RDP_BLOCK_DEPTH_TEST_UPDATE : RDP_BLOCK_DEPTH_TEST)
-        : (depth->update ? RDP_BLOCK_DEPTH_UPDATE : RDP_BLOCK_DEPTH_NONE);
-    if (plan->depth != RDP_BLOCK_DEPTH_NONE && depth->image_address &&
+    /* The shifts reach the result only through the memory-alpha B factor of a
+     * cycle that runs: the first of two always, the final one only when
+     * blending can be enabled at all. */
+    const rdp_blend_state *blend = &primitive->fragment.blend;
+    const bool two_cycle_blend = blend->cycle_count == 2u;
+    primitive->fragment.depth.blend_shift_live =
+        (two_cycle_blend && (blend->program.cycle[0].factor_b & 3u) == 1u) ||
+        ((blend->force_blend || primitive->fragment.antialias) &&
+         (blend->program.cycle[two_cycle_blend ? 1u : 0u].factor_b & 3u) == 1u);
+    /* Address 0 is an ordinary depth image: the RDP has no "unset" value, and
+     * a depth image aliased onto the color image at 0 is drawn through. */
+    if ((depth->compare || depth->update) &&
         (has_depth || depth->source_primitive)) {
-        plan->stages |= RDP_BLOCK_STAGE_DEPTH;
+        plan->stages |= RDP_DRAW_DEPTH;
         /* Only a compare consults coverage, and only z-modes 0 and 1 consult the
          * overflow it produces, so every other depth draw keeps the early test. */
         if (depth->compare && primitive->fragment.cvg_times_alpha &&
             (depth->mode & 3u) < 2u)
-            plan->stages |= RDP_BLOCK_STAGE_DEPTH_LATE;
+            plan->stages |= RDP_DRAW_DEPTH_LATE;
     }
-    if (has_shade && (primitive->color.needs_shade ||
-        (primitive->fragment.blend.input_mask & RDP_BLENDER_INPUT_SHADE_ALPHA)))
-        plan->stages |= RDP_BLOCK_STAGE_SHADE;
     /* The command payload only controls whether texture coordinates are
      * supplied. The texture unit is enabled by combiner demand; untextured
      * triangles can still sample with the zero coordinates from span setup. */
-    if (((has_texture || has_shade) &&
+    if ((has_texture && primitive->color.cycle_type == RDP_CYCLE_COPY) ||
+        ((has_texture || has_shade) &&
          (primitive->color.needs_texel0 || primitive->color.needs_texel1)) ||
         (has_texture && primitive->color.needs_lod_fraction)) {
-        plan->stages |= RDP_BLOCK_STAGE_TEXTURE;
-        plan->sampler = primitive->texture.sampler_class == RDP_SAMPLER_RGBA16_BILERP
-            ? RDP_BLOCK_SAMPLER_RGBA16_BILERP
+        plan->stages |= RDP_DRAW_TEXTURE;
+        plan->texture_unit =
+            primitive->color.cycle_type != RDP_CYCLE_COPY &&
+            primitive_needs_full_unit(primitive, lod_tiles)
+            ? RDP_TEXTURE_UNIT_FULL
+            : primitive->texture.sampler_class == RDP_SAMPLER_RGBA16_BILERP
+            ? RDP_TEXTURE_UNIT_RGBA16_BILERP
             : primitive->texture.sampler_class == RDP_SAMPLER_RGBA16_POINT
-                ? RDP_BLOCK_SAMPLER_RGBA16_POINT
-                : primitive->texture.sampler_class == RDP_SAMPLER_I4_BILERP
-                    ? RDP_BLOCK_SAMPLER_I4_BILERP
-                    : primitive->texture.sampler_class == RDP_SAMPLER_CI4_TLUT_BILERP
-                        ? RDP_BLOCK_SAMPLER_CI4_TLUT_BILERP
-                    : primitive->texture.sampler_class == RDP_SAMPLER_CI4_TLUT_POINT
-                        ? RDP_BLOCK_SAMPLER_CI4_TLUT_POINT
-                    : primitive->texture.sampler_class == RDP_SAMPLER_CI8_TLUT_BILERP
-                        ? RDP_BLOCK_SAMPLER_CI8_TLUT_BILERP
-                        : primitive->texture.sampler_class == RDP_SAMPLER_I8_BILERP
-                            ? RDP_BLOCK_SAMPLER_I8_BILERP
-                            : primitive->texture.sampler_class == RDP_SAMPLER_IA8_BILERP
-                                ? RDP_BLOCK_SAMPLER_IA8_BILERP : RDP_BLOCK_SAMPLER_GENERIC;
+                ? RDP_TEXTURE_UNIT_RGBA16_POINT : RDP_TEXTURE_UNIT_GENERIC;
     } else {
-        plan->sampler = RDP_BLOCK_SAMPLER_NONE;
+        plan->texture_unit = RDP_TEXTURE_UNIT_NONE;
     }
-    if ((plan->stages & RDP_BLOCK_STAGE_TEXTURE) &&
+    if ((plan->stages & RDP_DRAW_TEXTURE) &&
         (primitive->texture_lod || primitive->sharpen_lod || primitive->detail_lod ||
          primitive->color.needs_lod_fraction))
-        plan->stages |= RDP_BLOCK_STAGE_LOD;
-    if (primitive->fragment.blend.force_blend || primitive->fragment.blend.image_read)
-        plan->stages |= RDP_BLOCK_STAGE_BLEND;
+        plan->stages |= RDP_DRAW_LOD;
     if (primitive->fragment.blend.alpha_compare)
-        plan->stages |= RDP_BLOCK_STAGE_ALPHA_COMPARE;
+        plan->stages |= RDP_DRAW_ALPHA_COMPARE;
     if (primitive->fill_mode)
-        plan->stages |= RDP_BLOCK_STAGE_FILL;
-
-    plan->fragment_finish = fragment_fast_compile(primitive, plan);
+        plan->stages |= RDP_DRAW_FILL;
 }
 
-void pipeline_compile_triangle(rdp_primitive_state *primitive,
+void primitive_compile_triangle(rdp_primitive_state *primitive,
                                const rdp_state *registers,
                                const tmem_state *tmem,
                                const raster_decoded_triangle *triangle,
@@ -369,24 +428,25 @@ void pipeline_compile_triangle(rdp_primitive_state *primitive,
         return;
     }
 
-    pipeline_compile_common(primitive,
+    primitive_compile_common(primitive,
                             registers,
                             tmem,
                             triangle->position.tile);
     primitive->triangle = *triangle;
     primitive->lod_max_level = triangle->position.max_level;
+    uint32_t tile_count = 0u;
     if (triangle->has_texture && (primitive->texture_lod || primitive->sharpen_lod ||
                                   primitive->detail_lod ||
                                   primitive->color.needs_lod_fraction)) {
-        uint32_t tile_count = primitive->texture_lod
+        tile_count = primitive->texture_lod
             ? (uint32_t)primitive->lod_max_level + 2u : 1u;
         if (tile_count > 8u) tile_count = 8u;
         for (uint32_t offset = 0; offset < tile_count; offset++) {
             const uint32_t tile = (primitive->lod_base_tile + offset) & 7u;
             if (primitive->color.needs_texel0)
-                pipeline_compile_texture(&primitive->lod_textures[tile], registers, tmem, tile, false);
+                primitive_compile_texture(&primitive->lod_textures[tile], registers, tmem, tile, false);
             if (primitive->color.needs_texel1)
-                pipeline_compile_texture(&primitive->lod_textures_cycle1[tile], registers, tmem, tile, true);
+                primitive_compile_texture(&primitive->lod_textures_cycle1[tile], registers, tmem, tile, true);
         }
     }
     compile_depth_delta_state(&primitive->fragment.depth, triangle);
@@ -395,9 +455,12 @@ void pipeline_compile_triangle(rdp_primitive_state *primitive,
      * runs through the configured combiner and blender. */
     primitive->fill_mode = fill_mode &&
                            registers->other_modes.cycle_type == RDP_CYCLE_FILL;
-    primitive->span_kernel = RDP_SPAN_KERNEL_TRIANGLE;
-    pipeline_compile_block_plan(primitive, triangle->has_texture,
-                                triangle->has_shade, triangle->has_depth);
+    const bool copy = registers->other_modes.cycle_type == RDP_CYCLE_COPY;
+    primitive->kernel = copy ? RDP_KERNEL_TEXTURE_TRIANGLE_COPY
+                                  : RDP_KERNEL_TRIANGLE;
+    if (copy) primitive_compile_copy_texture(&primitive->texture);
+    primitive_compile_plan(primitive, triangle->has_texture,
+                                triangle->has_shade, triangle->has_depth, tile_count);
 }
 
 static _Thread_local rdp_primitive_state cache_primitive;
@@ -405,25 +468,24 @@ static _Thread_local uint32_t cache_tile;
 static _Thread_local uint8_t cache_max_level;
 static _Thread_local bool cache_has_texture;
 static _Thread_local bool cache_has_shade;
-static _Thread_local bool cache_has_depth;
 static _Thread_local bool cache_fill_mode;
 static _Thread_local bool cache_valid;
 static _Thread_local bool cache_dirty;
 static _Atomic uint32_t cache_generation = 1u;
 static _Thread_local uint32_t cache_seen_generation;
 
-void pipeline_compile_cache_invalidate(void)
+void primitive_cache_invalidate(void)
 {
     cache_dirty = true;
 }
 
-void pipeline_compile_cache_reset(void)
+void primitive_cache_reset(void)
 {
     cache_generation++;
     cache_dirty = true;
 }
 
-const rdp_primitive_state *pipeline_compile_triangle_cached(
+const rdp_primitive_state *primitive_compile_triangle_cached(
     const rdp_state *registers,
     const tmem_state *tmem,
     const raster_decoded_triangle *triangle,
@@ -439,18 +501,16 @@ const rdp_primitive_state *pipeline_compile_triangle_cached(
         cache_max_level == triangle->position.max_level &&
         cache_has_texture == triangle->has_texture &&
         cache_has_shade == triangle->has_shade &&
-        cache_has_depth == triangle->has_depth &&
         cache_fill_mode == fill_mode;
 
     if (!hit) {
-        pipeline_compile_triangle(&cache_primitive, registers, tmem, triangle, fill_mode);
+        primitive_compile_triangle(&cache_primitive, registers, tmem, triangle, fill_mode);
         cache_valid = true;
         cache_dirty = false;
         cache_tile = triangle->position.tile;
         cache_max_level = triangle->position.max_level;
         cache_has_texture = triangle->has_texture;
         cache_has_shade = triangle->has_shade;
-        cache_has_depth = triangle->has_depth;
         cache_fill_mode = fill_mode;
         return &cache_primitive;
     }
@@ -463,7 +523,12 @@ const rdp_primitive_state *pipeline_compile_triangle_cached(
     return &cache_primitive;
 }
 
-void pipeline_compile_rectangle(rdp_primitive_state *primitive,
+/* A rectangle has no z slopes. Its depth delta - the stored dz, the compare
+ * tolerance and the blend shift - comes from the primitive depth, or is the
+ * smallest delta, exactly as for a triangle whose slopes are zero. */
+static const raster_decoded_triangle rectangle_depth_slopes;
+
+void primitive_compile_rectangle(rdp_primitive_state *primitive,
                                 const rdp_state *registers,
                                 const tmem_state *tmem,
                                 uint32_t tile_index)
@@ -472,32 +537,22 @@ void pipeline_compile_rectangle(rdp_primitive_state *primitive,
         return;
     }
 
-    pipeline_compile_common(primitive, registers, tmem, tile_index);
+    primitive_compile_common(primitive, registers, tmem, tile_index);
+    compile_depth_delta_state(&primitive->fragment.depth, &rectangle_depth_slopes);
     const bool copy = registers->other_modes.cycle_type == RDP_CYCLE_COPY;
-    primitive->span_kernel = copy ? RDP_SPAN_KERNEL_TEXTURE_RECTANGLE_COPY
-                                  : RDP_SPAN_KERNEL_TEXTURE_RECTANGLE;
-    if (copy) {
-        /* The copy texture-coordinate pipeline does not apply clamp. Keep
-         * explicit masks, and model an unmasked axis as its full 10-bit
-         * coordinate period without changing ordinary cycle sampling. */
-        primitive->texture.tile.clamp_s = 0u;
-        primitive->texture.tile.clamp_t = 0u;
-        if (!primitive->texture.tile.mask_s) primitive->texture.tile.mask_s = 10u;
-        if (!primitive->texture.tile.mask_t) primitive->texture.tile.mask_t = 10u;
-        if (primitive->texture.tile.mask_s > 10u) primitive->texture.tile.mask_s = 10u;
-        if (primitive->texture.tile.mask_t > 10u) primitive->texture.tile.mask_t = 10u;
-        primitive->texture.width = (uint16_t)(1u << primitive->texture.tile.mask_s);
-        primitive->texture.height = (uint16_t)(1u << primitive->texture.tile.mask_t);
-    }
-    pipeline_compile_block_plan(primitive, true, false, false);
+    primitive->kernel = copy ? RDP_KERNEL_TEXTURE_RECTANGLE_COPY
+                                  : RDP_KERNEL_TEXTURE_RECTANGLE;
+    if (copy) primitive_compile_copy_texture(&primitive->texture);
+    primitive_compile_plan(primitive, true, false, false, 0u);
 }
 
-void pipeline_compile_color_rectangle(rdp_primitive_state *primitive,
+void primitive_compile_color_rectangle(rdp_primitive_state *primitive,
                                       const rdp_state *registers,
                                       const tmem_state *tmem)
 {
     if (!primitive || !registers) return;
-    pipeline_compile_common(primitive, registers, tmem, 0u);
-    primitive->span_kernel = RDP_SPAN_KERNEL_TEXTURE_RECTANGLE;
-    pipeline_compile_block_plan(primitive, false, false, false);
+    primitive_compile_common(primitive, registers, tmem, 0u);
+    compile_depth_delta_state(&primitive->fragment.depth, &rectangle_depth_slopes);
+    primitive->kernel = RDP_KERNEL_TEXTURE_RECTANGLE;
+    primitive_compile_plan(primitive, false, false, false, 0u);
 }

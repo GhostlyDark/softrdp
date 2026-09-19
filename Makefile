@@ -51,25 +51,30 @@ BUILD32_DIR := build32
 ifeq ($(WINDOWS),1)
 OBJ_DIR := $(BUILD_DIR)
 else
-OBJ_DIR := $(BUILD_DIR)/$(shell uname -s | tr '[:upper:]' '[:lower:]')
+UNAME_S := $(shell uname -s)
+OBJ_DIR := $(BUILD_DIR)/$(shell echo $(UNAME_S) | tr '[:upper:]' '[:lower:]')
 endif
 
 # ---- Flags -----------------------------------------------------------------
-SOFTRDP_LOG ?= 0
-
 CFLAGS ?= -O3 -g -flto
 
-SOFTRDP_FRAGMENT_FINISHERS ?= 1
-CFLAGS += -DSOFTRDP_FRAGMENT_FINISHERS=$(SOFTRDP_FRAGMENT_FINISHERS)
+# Development knobs. All three are off in a shipping build and none of them is
+# read anywhere in the render path, so leaving them alone costs nothing.
+SOFTRDP_LOG ?= 0
 
-SOFTRDP_FRAGMENT_PROFILE ?= 0
-CFLAGS += -DSOFTRDP_FRAGMENT_PROFILE=$(SOFTRDP_FRAGMENT_PROFILE)
+# Pixel census (src/core/kernel_census.h): counts pixels per draw state and
+# prints the tables at exit.
+SOFTRDP_CENSUS ?= 0
 
-SOFTRDP_VI_GAMMA_DITHER ?= 0
-CFLAGS += -DSOFTRDP_VI_GAMMA_DITHER=$(SOFTRDP_VI_GAMMA_DITHER)
+# Frame dump recorder: the file format writer (src/core/sr_dump.c) and the host
+# driver that feeds it (src/plugin/plugin_dump.c). Neither source is compiled
+# unless this is set; plugin_dump.h supplies no-op inlines when it is not.
+SOFTRDP_DUMP ?= 0
 
 CFLAGS += -std=c17 -Wall -Wextra -Wpedantic -MMD -MP -Isrc \
-	-DSOFTRDP_ENABLE_LOG=$(SOFTRDP_LOG)
+	-DSOFTRDP_ENABLE_LOG=$(SOFTRDP_LOG) \
+	-DSOFTRDP_CENSUS=$(SOFTRDP_CENSUS) \
+	-DSOFTRDP_ENABLE_DUMP=$(SOFTRDP_DUMP)
 
 # Enable AVX2 for x86 compiler targets without imposing an x86-only flag on
 # native ARM and other hosts. Detect the compiler target, not the machine
@@ -94,8 +99,17 @@ LDFLAGS ?= -flto
 # through the LLVMgold plugin, which ships in a separate llvm-*-dev package. lld
 # reads it natively and comes with clang, so prefer it rather than making the
 # build depend on a package that may not be installed.
+#
+# Two hosts must be left alone. Apple's clang drives ld64, which reads bitcode
+# through libLTO natively and rejects -fuse-ld=lld with "invalid linker name";
+# and a clang installed without lld fails the same way. So ask for lld only
+# where it is both needed and actually present.
 ifneq (,$(findstring clang,$(CC)))
+ifneq ($(UNAME_S),Darwin)
+ifneq (,$(shell command -v ld.lld 2>/dev/null))
 LDFLAGS += -fuse-ld=lld
+endif
+endif
 endif
 
 # Platform layer: the only core sources tied to an OS. A port swaps this list
@@ -117,25 +131,20 @@ PLUGIN_LIBS := -lpthread -ldl
 CFLAGS += -fPIC
 endif
 
-# Compiled once per scale, then namespaced.
+# Compiled once per scale, then namespaced. SOFTRDP_SCALE is deliberately not
+# defined anywhere else in this file: sr_scale.h defaults it to 1, which is what
+# the shared and plugin translation units want, and only these two rules
+# override it.
 SCALED_SRCS := \
 	src/core/sr.c \
 	src/core/rdp_commands.c \
 	src/core/rdp_memory.c \
 	src/core/framebuffer.c \
-	src/core/combiner.c \
-	src/core/combiner_fast.c \
-	src/core/blender.c \
-	src/core/fragment.c \
-	src/core/fragment_fast.c \
-	src/core/fragment_profile.c \
-	src/core/sampler_fast.c \
 	src/core/raster.c \
-	src/core/raster_coverage.c \
 	src/core/tmem.c \
-	src/core/primitive_state.c \
-	src/core/span_setup.c \
-	src/core/pipeline.c \
+	src/core/primitive.c \
+	src/core/kernel.c \
+	src/core/blend_divider.c \
 	src/core/vi.c
 
 # Compiled once, shared by both copies: the scale selector (the public sr_* API)
@@ -146,9 +155,21 @@ SHARED_CORE_SRCS := \
 	src/core/sr_async.c \
 	$(PLATFORM_SRCS)
 
+ifeq ($(SOFTRDP_DUMP),1)
+SHARED_CORE_SRCS += src/core/sr_dump.c
+endif
+
+# What both host adapters share once the host ABI has been unpacked: context
+# lifetime, the frame path, and the dump hooks. Linked into both DLLs.
+PLUGIN_SHARED_SRCS := \
+	src/plugin/plugin_common.c
+
+ifeq ($(SOFTRDP_DUMP),1)
+PLUGIN_SHARED_SRCS += src/plugin/plugin_dump.c
+endif
+
 PJ64_SRCS := \
 	src/plugin/pj64/pj64_gfx.c \
-	src/plugin/pj64/pj64_dump.c \
 	src/plugin/pj64/pj64_log.c
 
 M64P_SRCS := \
@@ -157,21 +178,24 @@ M64P_SRCS := \
 # One presenter for every OS. Its owned-context (WGL) half compiles away off
 # Windows; mupen64plus only ever uses the external-context half.
 PRESENT_SRCS := \
-	src/present/sr_present_gl.c
+	src/present/sr_present_gl.c \
+	src/present/sr_field_output.c
 
 # ---- Objects ---------------------------------------------------------------
-# 64-bit set (mupen64plus): core + present + m64p
+# 64-bit set (mupen64plus): core + present + plugin-shared + m64p
 CORE_OBJS    := $(patsubst src/core/%.c,$(OBJ_DIR)/core_s1_%.o,$(SCALED_SRCS)) \
 	$(patsubst src/core/%.c,$(OBJ_DIR)/core_s2_%.o,$(SCALED_SRCS)) \
 	$(patsubst src/core/%.c,$(OBJ_DIR)/core_%.o,$(SHARED_CORE_SRCS))
 PRESENT_OBJS := $(patsubst src/present/%.c,$(OBJ_DIR)/present_%.o,$(PRESENT_SRCS))
+SHARED_OBJS  := $(patsubst src/plugin/%.c,$(OBJ_DIR)/plugin_%.o,$(PLUGIN_SHARED_SRCS))
 M64P_OBJS    := $(patsubst src/plugin/mupen64plus/%.c,$(OBJ_DIR)/m64p_%.o,$(M64P_SRCS))
 
-# 32-bit set (Project64): core + present + pj64
+# 32-bit set (Project64): core + present + plugin-shared + pj64
 CORE32_OBJS    := $(patsubst src/core/%.c,$(BUILD32_DIR)/core_s1_%.o,$(SCALED_SRCS)) \
 	$(patsubst src/core/%.c,$(BUILD32_DIR)/core_s2_%.o,$(SCALED_SRCS)) \
 	$(patsubst src/core/%.c,$(BUILD32_DIR)/core_%.o,$(SHARED_CORE_SRCS))
 PRESENT32_OBJS := $(patsubst src/present/%.c,$(BUILD32_DIR)/present_%.o,$(PRESENT_SRCS))
+SHARED32_OBJS  := $(patsubst src/plugin/%.c,$(BUILD32_DIR)/plugin_%.o,$(PLUGIN_SHARED_SRCS))
 PJ64_OBJS      := $(patsubst src/plugin/pj64/%.c,$(BUILD32_DIR)/pj64_%.o,$(PJ64_SRCS))
 
 PJ64_DLL := $(BUILD32_DIR)/softrdp-pj64.dll
@@ -207,6 +231,8 @@ $(OBJ_DIR)/core_%.o: src/core/%.c | $(OBJ_DIR)
 
 $(OBJ_DIR)/m64p_%.o: src/plugin/mupen64plus/%.c | $(OBJ_DIR)
 	$(CC) $(HOST_CFLAGS) -c $< -o $@
+$(OBJ_DIR)/plugin_%.o: src/plugin/%.c | $(OBJ_DIR)
+	$(CC) $(HOST_CFLAGS) -c $< -o $@
 $(OBJ_DIR)/present_%.o: src/present/%.c | $(OBJ_DIR)
 	$(CC) $(HOST_CFLAGS) -c $< -o $@
 
@@ -220,15 +246,31 @@ $(BUILD32_DIR)/core_%.o: src/core/%.c | $(BUILD32_DIR)
 
 $(BUILD32_DIR)/pj64_%.o: src/plugin/pj64/%.c | $(BUILD32_DIR)
 	$(PJ64_CC) $(PJ64_CFLAGS) -c $< -o $@
+$(BUILD32_DIR)/plugin_%.o: src/plugin/%.c | $(BUILD32_DIR)
+	$(PJ64_CC) $(PJ64_CFLAGS) -c $< -o $@
 $(BUILD32_DIR)/present_%.o: src/present/%.c | $(BUILD32_DIR)
 	$(PJ64_CC) $(PJ64_CFLAGS) -c $< -o $@
 
 # ---- Link ------------------------------------------------------------------
-$(M64P_DLL): $(CORE_OBJS) $(PRESENT_OBJS) $(M64P_OBJS)
-	$(CC) -shared $^ -o $@ $(LDFLAGS) $(PLUGIN_LIBS)
+# The shipped plugins drop their debug sections: -g stays on every object, so
+# the build tree is still fully debuggable, but the DWARF it produces is ~85% of
+# an unstripped DLL (16.6 of 20.1 MB) and is never loaded at run time.
+# `make PLUGIN_LDFLAGS=` keeps it.
+#
+# Not on macOS: ld64 leaves DWARF in the .o files and only ever collects it into
+# a .dSYM bundle on demand, so the linked library is already free of it and has
+# nothing to strip - and ld64 treats -s as obsolete.
+ifeq ($(UNAME_S),Darwin)
+PLUGIN_LDFLAGS ?=
+else
+PLUGIN_LDFLAGS ?= -s
+endif
 
-$(PJ64_DLL): $(CORE32_OBJS) $(PRESENT32_OBJS) $(PJ64_OBJS)
-	$(PJ64_CC) -shared $^ -o $@ $(LDFLAGS) $(PLUGIN_LIBS)
+$(M64P_DLL): $(CORE_OBJS) $(PRESENT_OBJS) $(SHARED_OBJS) $(M64P_OBJS)
+	$(CC) -shared $^ -o $@ $(LDFLAGS) $(PLUGIN_LDFLAGS) $(PLUGIN_LIBS)
+
+$(PJ64_DLL): $(CORE32_OBJS) $(PRESENT32_OBJS) $(SHARED32_OBJS) $(PJ64_OBJS)
+	$(PJ64_CC) -shared $^ -o $@ $(LDFLAGS) $(PLUGIN_LDFLAGS) $(PLUGIN_LIBS)
 
 # ---- Clean -----------------------------------------------------------------
 ifeq ($(WINDOWS),1)

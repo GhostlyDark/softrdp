@@ -1,4 +1,12 @@
 /*
+ * Portions of the internal-resolution scaling implementation are adapted
+ * from Parallel-RDP.
+ *
+ * Copyright (c) 2020 Themaister
+ * Used under the MIT License
+ */
+
+/*
  * Copyright (c) 2026 PixelMechanic0
  * Licensed under the MIT License.
  *
@@ -6,9 +14,9 @@
  */
 
 #include "raster.h"
+#include <string.h>
 
 #include "framebuffer.h"
-#include "pipeline.h"
 
 #include <stdint.h>
 
@@ -107,6 +115,19 @@ static raster_depth_setup decode_depth_setup(const uint32_t *w)
     return setup;
 }
 
+/* A triangle without a z block still runs the z pipe; othermode decides
+ * whether it compares and writes. The coefficient loader latches the
+ * triangle's own header doubleword into both z-block slots:
+ * z = dzde = hi32, dzdx = dzdy = lo32. */
+static raster_depth_setup decode_header_depth_setup(const uint32_t *w)
+{
+    raster_depth_setup setup;
+
+    setup.z = setup.dzde = (int32_t)w[0];
+    setup.dzdx = setup.dzdy = (int32_t)w[1];
+    return setup;
+}
+
 /*
  * Lift a triangle setup into raster space.
  *
@@ -116,9 +137,9 @@ static raster_depth_setup decode_depth_setup(const uint32_t *w)
  * quarter-scanlines per hardware scanline in exactly the same ratio as it has
  * more x units per hardware pixel.
  *
- * The `& ~1` truncation the edge walker applies to an x origin is a hardware
- * artefact at hardware precision, so it happens before the scaling rather than
- * after, where it would be a no-op.
+ * The `& ~1` truncation the hardware applies to an x origin is an artefact at
+ * hardware precision, so it happens before the scaling rather than after, where
+ * it would be a no-op.
  */
 static void scale_triangle_setup(raster_triangle_setup *setup)
 {
@@ -185,7 +206,7 @@ static void raster_edge_cursor_init(raster_edge_cursor *cursor,
 {
     /* Snapped at hardware precision: `& ~3` means "a whole hardware
      * scanline", and applying it after scaling would snap to half of one,
-     * displacing the whole edge walk for every triangle whose yh happens to
+     * displacing every scanline of every triangle whose yh happens to
      * carry the bits the mask discards. */
     const int64_t yh_base = sr_snap_scaled(setup->yh, 2u);
     const int32_t step_major = edge_step(setup->dxhdy);
@@ -218,8 +239,25 @@ static inline void raster_edge_cursor_advance(raster_edge_cursor *cursor,
     }
 }
 
+static inline bool raster_minor_uses_lower(const raster_triangle_setup *setup,
+                                           int64_t y_sub)
+{
+    /* Minor-edge selection begins with xm/dxmdy at the rounded triangle start.
+     * The xl/dxldy segment becomes active only when ym is reached during the
+     * primitive, so an earlier ym cannot preselect the lower segment. */
+    const int64_t y_start = sr_snap_scaled(setup->yh, 2u);
+    return setup->ym >= y_start && y_sub >= setup->ym;
+}
+
+static inline bool scissor_accepts_raster_y(const rdp_state *state, uint32_t y)
+{
+    return !state->scissor_field ||
+           ((sr_raster_to_pixel(y) & 1u) ==
+            (uint32_t)state->scissor_keep_odd);
+}
+
 /*
- * Two properties of the hardware edge walker that a wide accumulator with a
+ * Two properties of the fixed-width raster coordinates that a wide accumulator with a
  * numeric clamp does not have, and that only show up once a slope is steep
  * enough to matter:
  *
@@ -249,7 +287,8 @@ static inline int32_t raster_edge_snap(int32_t x)
 }
 
 /* Rectangles carry their edges already clipped, so they only need the plain
- * numeric clamp; the snapping above models the triangle edge walker. */
+ * numeric clamp; the snapping above models how the hardware steps triangle
+ * edges. */
 static int32_t clamp_edge_x(int64_t x, int32_t minimum, int32_t maximum)
 {
     if (x < minimum) return minimum;
@@ -296,7 +335,8 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
         const int32_t major =
             raster_edge_snap(raster_edge_truncate(cursor->major[row]));
         const int32_t minor = raster_edge_snap(raster_edge_truncate(
-            y_sub < setup->ym ? cursor->upper[row] : cursor->lower[row]));
+            raster_minor_uses_lower(setup, y_sub) ?
+                cursor->lower[row] : cursor->upper[row]));
         int32_t edge_l = setup->flip ? major : minor;
         int32_t edge_r = setup->flip ? minor : major;
 
@@ -352,6 +392,24 @@ static bool triangle_span_for_y(const raster_triangle_setup *setup,
     return span->x0 <= span->x1;
 }
 
+static void raster_setup_texel1_peek(const rdp_primitive_state *primitive,
+                                     const rdp_state *state,
+                                     const raster_edge_cursor *next_cursor,
+                                     int y,
+                                     int yl,
+                                     rdp_span *work);
+static sr_result triangle_rows_peek(sr_memory *memory,
+                                    const rdp_state *state,
+                                    const rdp_primitive_state *primitive,
+                                    const raster_decoded_triangle *decoded,
+                                    int yh, int yl, int terminal_y,
+                                    bool fill_span, uint32_t stride,
+                                    uint32_t offset);
+static inline __attribute__((always_inline)) sr_result triangle_rows(
+    sr_memory *memory, const rdp_state *state, const rdp_primitive_state *primitive,
+    const raster_decoded_triangle *decoded, int yh, int yl, int terminal_y,
+    bool fill_span, uint32_t stride, uint32_t offset, const bool peek);
+
 static bool fill_triangle_span_for_y(const raster_triangle_setup *setup,
                                      const rdp_state *state,
                                      const raster_edge_cursor *cursor,
@@ -375,21 +433,56 @@ static bool fill_triangle_span_for_y(const raster_triangle_setup *setup,
      */
     const int sub_y0 = (int)scale_scissor(state->scissor_y0);
     const int sub_y1 = (int)scale_scissor(state->scissor_y1);
+    const int32_t lo_scissor =
+        (int32_t)(state->scissor_x0 << 1) * (int32_t)SOFTRDP_SCALE;
+    const int32_t hi_scissor =
+        (int32_t)(state->scissor_x1 << 1) * (int32_t)SOFTRDP_SCALE;
     int major_lo = 0x3fffffff, major_hi = -0x3fffffff;
     int minor_lo = 0x3fffffff, minor_hi = -0x3fffffff;
+    bool all_over = true, all_under = true;
     for (int row = 0; row < 4; row++) {
         const int64_t y_sub = (int64_t)y * 4 + row;
+        int32_t major_edge = raster_edge_snap(
+            raster_edge_truncate(cursor->major[row]));
+        int32_t minor_edge = raster_edge_snap(raster_edge_truncate(
+            raster_minor_uses_lower(setup, y_sub) ?
+                cursor->lower[row] : cursor->upper[row]));
+        const int32_t unclipped_major = major_edge;
+        const int32_t unclipped_minor = minor_edge;
+        const int32_t edge_l = setup->flip ? major_edge : minor_edge;
+        const int32_t edge_r = setup->flip ? minor_edge : major_edge;
+        const int32_t near_edge = edge_l < edge_r ? edge_l : edge_r;
+        all_over = all_over && near_edge >= hi_scissor;
+        all_under = all_under && (edge_l > edge_r ? edge_l : edge_r) < lo_scissor;
+        /* Horizontal rejection is a scanline-wide reduction. Subrows outside
+         * the vertical interval still affect that reduction, although they do
+         * not contribute endpoints to the resulting span. */
         if (y_sub < setup->yh || y_sub >= setup->yl) continue;
         if (y_sub < sub_y0 || y_sub >= sub_y1) continue;
-        const int major = fixed_floor_div(cursor->major[row], 0x10000);
-        const int minor = fixed_floor_div(
-            y_sub < setup->ym ? cursor->upper[row] : cursor->lower[row], 0x10000);
+        if (major_edge < lo_scissor) major_edge = lo_scissor;
+        if (major_edge > hi_scissor) major_edge = hi_scissor;
+        if (minor_edge < lo_scissor) minor_edge = lo_scissor;
+        if (minor_edge > hi_scissor) minor_edge = hi_scissor;
+        /* Crossed pairs are invalid sub-scanlines, not endpoints to fold into
+         * the fill span. Check both sides of clipping: clipping must not turn
+         * a crossed pair into a boundary pixel, while the clipped comparison
+         * still catches pairs that cross at a scissor edge. */
+        const bool crossed_before_clip =
+            (setup->flip ? ((unclipped_minor >> 1) < (unclipped_major >> 1)) :
+                           ((unclipped_major >> 1) < (unclipped_minor >> 1)));
+        if (crossed_before_clip ||
+            (setup->flip ? ((minor_edge >> 1) < (major_edge >> 1)) :
+                           ((major_edge >> 1) < (minor_edge >> 1)))) {
+            continue;
+        }
+        const int major = fixed_floor_div(major_edge, 8);
+        const int minor = fixed_floor_div(minor_edge, 8);
         if (major < major_lo) major_lo = major;
         if (major > major_hi) major_hi = major;
         if (minor < minor_lo) minor_lo = minor;
         if (minor > minor_hi) minor_hi = minor;
     }
-    if (major_lo > major_hi) return false;  /* no sub-scanline contributes */
+    if (major_lo > major_hi || all_over || all_under) return false;
     if (setup->flip) {
         span->x0 = major_lo;
         span->x1 = minor_hi;
@@ -434,6 +527,18 @@ sr_result raster_decode_triangle(const rdp_command *cmd, raster_decoded_triangle
 
     *out = (raster_decoded_triangle){0};
     out->position = decode_triangle_setup(cmd);
+
+    switch (cmd->id) {
+    case RDP_CMD_FILL_TRIANGLE:
+    case RDP_CMD_TEXTURE_TRIANGLE:
+    case RDP_CMD_SHADE_TRIANGLE:
+    case RDP_CMD_SHADE_TEXTURE_TRIANGLE:
+        out->has_depth = true;
+        out->depth = decode_header_depth_setup(&cmd->words[0]);
+        break;
+    default:
+        break;
+    }
 
     switch (cmd->id) {
     case RDP_CMD_FILL_TRIANGLE:                   return SR_OK;
@@ -489,6 +594,17 @@ static inline void scale_rect(raster_rect *rect)
 #endif
 }
 
+/* Every primitive drawn to an 8bpp image drops bit 1 of two phases of the
+ * memory interface's latched ninth-bit pair. */
+static void clear_hidden_latch_phases(sr_memory *memory, const rdp_state *state)
+{
+    if (state->color_image.size != RDP_SIZE_8BPP) return;
+    for (uint32_t sample = 0; sample < SR_SCALE_SAMPLES; sample++) {
+        memory->copy_hidden_latch[sample][0] &= 1u;
+        memory->copy_hidden_latch[sample][4] &= 1u;
+    }
+}
+
 static bool clip_rect_to_scissor(raster_rect *rect, const rdp_state *state)
 {
     /* Scissor high edges are literal 10.2 fixed-point values. A high edge of 0
@@ -500,14 +616,21 @@ static bool clip_rect_to_scissor(raster_rect *rect, const rdp_state *state)
         state->scissor_y1 <= state->scissor_y0) {
         return false;
     }
+    /* Fill and copy keep any pixel or line that a low scissor edge only
+     * partially clips, and treat the high x edge as inclusive. */
+    const bool whole_pixels = state->other_modes.cycle_type == RDP_CYCLE_FILL ||
+                              state->other_modes.cycle_type == RDP_CYCLE_COPY;
+    const uint32_t round_up = whole_pixels ? 0u : 3u;
     if (state->scissor_x0 > rect->x0 << 2) {
-        rect->x0 = (state->scissor_x0 + 3u) >> 2;
+        rect->x0 = (state->scissor_x0 + round_up) >> 2;
     }
     if (state->scissor_y0 > rect->y0 << 2) {
-        rect->y0 = (state->scissor_y0 + 3u) >> 2;
+        rect->y0 = (state->scissor_y0 + round_up) >> 2;
     }
-    if (state->scissor_x1 <= rect->x1 << 2) {
-        rect->x1 = (state->scissor_x1 - 1u) >> 2;
+    const uint32_t x1_limit = whole_pixels ? state->scissor_x1 >> 2
+                                           : (state->scissor_x1 - 1u) >> 2;
+    if (rect->x1 > x1_limit) {
+        rect->x1 = x1_limit;
     }
     if (state->scissor_y1 <= rect->y1 << 2) {
         rect->y1 = (state->scissor_y1 - 1u) >> 2;
@@ -527,50 +650,80 @@ sr_result raster_submit_triangle(sr_memory *memory,
     raster_decoded_triangle decoded = cmd->decoded.triangle;
     scale_triangle_setup(&decoded.position);
 
-    const bool fill_triangle = cmd->id == RDP_CMD_FILL_TRIANGLE;
     /*
-     * FILL_TRIANGLE names the command payload - no shade, texture or depth
-     * coefficients - not the rasterization rule. Only FILL cycle mode uses the
-     * coverage-free fill span; in one- or two-cycle mode a 0x08 triangle runs
-     * the ordinary combiner and blender and therefore needs real per-sample
-     * coverage. Selecting the span by opcode instead handed those primitives
-     * full coverage on every pixel, which CVG_CLAMP hides by saturating and
-     * CVG_WRAP exposes on every edge pixel. Same condition as
-     * pipeline_compile_triangle's fill_mode, so the two cannot disagree.
+     * The opcode selects the payload size, not the rasterization rule. Builders
+     * may emit the full shade/texture/depth payload even when fill cycle ignores
+     * all attributes. Conversely, a short 0x08 payload in one- or two-cycle mode
+     * still uses normal sampled coverage and the configured color pipeline.
      */
-    const bool fill_span = fill_triangle &&
-                           state->other_modes.cycle_type == RDP_CYCLE_FILL;
+    const bool fill_cycle = state->other_modes.cycle_type == RDP_CYCLE_FILL;
+    const bool fill_span = fill_cycle;
+    const bool byte_copy =
+        state->other_modes.cycle_type == RDP_CYCLE_COPY &&
+        state->color_image.size <= RDP_SIZE_8BPP;
+    /* Byte-pair latch state is command-ordered, so scanlines using it cannot
+     * be split between workers. The lead worker reconstructs the full draw. */
+    const bool ordered_hidden = byte_copy ||
+        state->color_image.size == RDP_SIZE_8BPP;
+    if (ordered_hidden && state->worker_stride > 1u &&
+        state->worker_offset != 0u)
+        return SR_OK;
+    clear_hidden_latch_phases(memory, state);
     /* A scanline participates if ANY of its four sub-scanlines falls inside
      * [yh, yl) - the same rule in fill mode as everywhere else, since the fill
      * span is the union of the sub-scanlines rather than the centre sample.
      * Rows that turn out to contribute nothing are dropped by the span itself. */
     const int yh = fixed_floor_div(decoded.position.yh, 4);
     const int yl = fixed_ceil_div(decoded.position.yl, 4);
+    const int scissor_last_y =
+        ((int)scale_scissor(state->scissor_y1) - 1) >> 2;
+    const int terminal_y = yl - 1 < scissor_last_y ? yl - 1 : scissor_last_y;
 
     if (yl <= yh) {
         return SR_OK;
     }
 
     const rdp_primitive_state *primitive =
-        pipeline_compile_triangle_cached(state, tmem, &decoded, fill_triangle);
+        primitive_compile_triangle_cached(state, tmem, &decoded, fill_cycle);
 
     /* Scanline-parallel worker assignment: this call renders only the
      * scanlines owned by its worker. Default stride 1 / offset 0 renders every
      * scanline (single-threaded). The edge cursor is walked for every scanline
      * regardless, so each worker independently reconstructs edge state. */
-    const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
-    const uint32_t offset = state->worker_offset;
+    const uint32_t stride = ordered_hidden ? 1u
+        : (state->worker_stride ? state->worker_stride : 1u);
+    const uint32_t offset = ordered_hidden ? 0u : state->worker_offset;
 
+    const bool texel1_peek = !fill_span && decoded.has_texture &&
+        primitive->color.next_texel && !primitive->color.two_cycle &&
+        (primitive->plan.stages & RDP_DRAW_TEXTURE) != 0u;
+    return texel1_peek
+        ? triangle_rows_peek(memory, state, primitive, &decoded, yh, yl, terminal_y,
+                             fill_span, stride, offset)
+        : triangle_rows(memory, state, primitive, &decoded, yh, yl, terminal_y,
+                        fill_span, stride, offset, false);
+}
+
+/* The scanlines of a triangle. Only the instance with peek sets up the
+ * one-cycle TEXEL1 hand-over, so the common loop carries none of it. */
+static inline __attribute__((always_inline)) sr_result triangle_rows(
+    sr_memory *memory, const rdp_state *state, const rdp_primitive_state *primitive,
+    const raster_decoded_triangle *decoded, int yh, int yl, int terminal_y,
+    bool fill_span, uint32_t stride, uint32_t offset, const bool peek)
+{
     raster_edge_cursor edge_cursor;
-    raster_edge_cursor_init(&edge_cursor, &decoded.position, yh);
+    raster_edge_cursor_init(&edge_cursor, &decoded->position, yh);
 
     for (int y = yh; y < yl; y++) {
         raster_span span;
         const bool has_span = fill_span
-            ? fill_triangle_span_for_y(&decoded.position, state, &edge_cursor, y, &span)
-            : triangle_span_for_y(&decoded.position, state, &edge_cursor, y, &span);
-        raster_edge_cursor_advance(&edge_cursor, &decoded.position);
+            ? fill_triangle_span_for_y(&decoded->position, state, &edge_cursor, y, &span)
+            : triangle_span_for_y(&decoded->position, state, &edge_cursor, y, &span);
+        raster_edge_cursor_advance(&edge_cursor, &decoded->position);
         if (!has_span) {
+            continue;
+        }
+        if (!scissor_accepts_raster_y(state, (uint32_t)y)) {
             continue;
         }
         /* Ownership must key on the ABSOLUTE scanline, not one relative to this
@@ -581,16 +734,28 @@ sr_result raster_submit_triangle(sr_memory *memory,
             continue;
         }
 
-        rdp_span_work work;
-        pipeline_setup_triangle_span(primitive, span.x0, span.x1, y, &work);
+        rdp_span work;
+        raster_setup_triangle_span(primitive, span.x0, span.x1, y, &work);
+        work.copy_primitive_terminal = y == terminal_y;
         work.coverage = span.coverage;
-        const sr_result result = pipeline_render_span(memory, primitive, &work);
+        if (peek)
+            raster_setup_texel1_peek(primitive, state, &edge_cursor, y, yl, &work);
+        const sr_result result = kernel_render_span(memory, primitive, &work);
         if (result != SR_OK) {
             return result;
         }
     }
 
     return SR_OK;
+}
+
+static __attribute__((noinline)) sr_result triangle_rows_peek(
+    sr_memory *memory, const rdp_state *state, const rdp_primitive_state *primitive,
+    const raster_decoded_triangle *decoded, int yh, int yl, int terminal_y,
+    bool fill_span, uint32_t stride, uint32_t offset)
+{
+    return triangle_rows(memory, state, primitive, decoded, yh, yl, terminal_y,
+                         fill_span, stride, offset, true);
 }
 
 /*
@@ -665,7 +830,7 @@ static void rectangle_coverage_for_y(raster_coverage_span *coverage,
     const uint32_t y_sub = y * 4u;
     /* Interior scanlines are the overwhelming majority and reuse the prebuilt
      * span untouched, which keeps the fully covered range intact so their
-     * packets never reach the per-sample evaluation at all. */
+     * pixels never reach the per-sample evaluation at all. */
     if (y_sub >= source->y_top && y_sub + 4u <= source->y_bottom) {
         return;
     }
@@ -690,21 +855,37 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
 {
     const rdp_rect_cmd *rect_cmd = &cmd->decoded.rect;
     const uint32_t tile_index = rect_cmd->tile_index;
-    const int32_t s0 = rect_cmd->s0 * 32;
-    const int32_t t0 = rect_cmd->t0 * 32;
-    /* Copy mode advances one texture coordinate step per four-pixel copy
-     * group. This scalar renderer emits one framebuffer pixel at a time, so
-     * convert the command's group derivative to a per-pixel derivative. */
-    const bool flip = rect_cmd->flip;
     const bool copy = state->other_modes.cycle_type == RDP_CYCLE_COPY;
+    /* A copy-mode fill's zeroed (s, t, w) goes through the perspective
+     * divide, and the copy pipe has no clamp stage: the w <= 0 carry
+     * saturates both coordinates to +0x7fff, which fetches texel
+     * (1023, 1023). */
+    const bool fill_saturates = cmd->id == RDP_CMD_FILL_RECTANGLE &&
+        state->other_modes.perspective;
+    const int32_t s0 = (fill_saturates ? 0x7fff : rect_cmd->s0) * 32;
+    const int32_t t0 = (fill_saturates ? 0x7fff : rect_cmd->t0) * 32;
+    const bool flip = rect_cmd->flip;
+    const bool byte_copy = copy && state->color_image.size <= RDP_SIZE_8BPP;
+    /* See the triangle path: this latch is shared by the whole command. */
+    const bool ordered_hidden = byte_copy ||
+        state->color_image.size == RDP_SIZE_8BPP;
+    if (ordered_hidden && state->worker_stride > 1u &&
+        state->worker_offset != 0u)
+        return SR_OK;
+    clear_hidden_latch_phases(memory, state);
     /* TexRectFlip transposes the command derivatives: command dsdx advances S
      * vertically and command dtdy advances T horizontally.  In copy mode the
-     * horizontal derivative describes a four-pixel group. */
+     * horizontal derivative is applied once per 64-bit copy group. */
     const int32_t dsdy = flip ? rect_cmd->dsdx : 0;
-    const int32_t dtdx = flip ? (copy ? rect_cmd->dtdy >> 2 : rect_cmd->dtdy) : 0;
-    const int32_t dsdx = flip ? 0 : (copy ? rect_cmd->dsdx >> 2 : rect_cmd->dsdx);
+    const int32_t dtdx = flip ? rect_cmd->dtdy : 0;
+    const int32_t dsdx = flip ? 0 : rect_cmd->dsdx;
     const int32_t dtdy = flip ? 0 : rect_cmd->dtdy;
-    
+    /* Outside copy mode the coordinates are interpolated from the exact xh
+     * rather than from its whole pixel. */
+    const int64_t xfrac = copy ? 0 : (int64_t)(rect_cmd->xh & 3u);
+    const int32_t s_start = s0 + (int32_t)((-(int64_t)dsdx * xfrac) >> 2);
+    const int32_t t_start = t0 + (int32_t)((-(int64_t)dtdx * xfrac) >> 2);
+
     raster_rect rect = {
         .x0 = rect_cmd->x0,
         .y0 = rect_cmd->y0,
@@ -727,11 +908,11 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
     scale_rect(&rect);
 
     rdp_primitive_state primitive;
-    pipeline_compile_rectangle(&primitive, state, tmem, tile_index);
+    primitive_compile_rectangle(&primitive, state, tmem, tile_index);
 
     /* Only one- and two-cycle rectangles carry edge coverage. Copy and fill
      * snap to whole samples on the hardware, and leaving the span untouched
-     * makes pipeline_setup_rectangle_span's "everything is covered" default
+     * makes raster_setup_rectangle_span's "everything is covered" default
      * stand. */
     const bool edge_coverage = state->other_modes.cycle_type == RDP_CYCLE_1 ||
                                state->other_modes.cycle_type == RDP_CYCLE_2;
@@ -742,39 +923,45 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
 
     /* Render only this worker's scanlines; otherwise every worker would render
      * the whole rectangle and blended rectangles would be composited twice. */
-    const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
-    const uint32_t offset = state->worker_offset;
+    const uint32_t stride = ordered_hidden ? 1u
+        : (state->worker_stride ? state->worker_stride : 1u);
+    const uint32_t offset = ordered_hidden ? 0u : state->worker_offset;
 
     for (uint32_t y = rect.y0; y <= rect.y1; y++) {
+        if (!scissor_accepts_raster_y(state, y)) {
+            continue;
+        }
         if ((y % stride) != offset) {
             continue;
         }
         /* dx and dy count raster steps into a derivative expressed per hardware
          * pixel, so they go through the same snapped accumulation the triangle
          * attributes use. */
-        const int32_t dx = (int32_t)(rect.x0 - base_x);
+        /* Copy groups count from the clipped span start, so clipping does not
+         * advance the texture coordinate. */
+        const int32_t dx = copy ? 0 : (int32_t)(rect.x0 - base_x);
         const int32_t dy = (int32_t)(y - base_y);
 #if SR_RECT_NATIVE
         /* Native-resolution coordinates: drop the raster steps within a
          * hardware pixel and keep the full per-hardware-pixel derivative, so
          * every sample of that pixel samples the texel scale 1 would have. */
-        const int32_t s_fixed = (int32_t)(s0 + sr_native_steps(dsdx, dx) +
+        const int32_t s_fixed = (int32_t)(s_start + sr_native_steps(dsdx, dx) +
                                                sr_native_steps(dsdy, dy));
-        const int32_t t_fixed = (int32_t)(t0 + sr_native_steps(dtdx, dx) +
+        const int32_t t_fixed = (int32_t)(t_start + sr_native_steps(dtdx, dx) +
                                                sr_native_steps(dtdy, dy));
         const int32_t span_dsdx = dsdx;
         const int32_t span_dtdx = dtdx;
 #else
-        const int32_t s_fixed = (int32_t)(s0 + sr_scaled_steps(dsdx, dx) +
+        const int32_t s_fixed = (int32_t)(s_start + sr_scaled_steps(dsdx, dx) +
                                                sr_scaled_steps(dsdy, dy));
-        const int32_t t_fixed = (int32_t)(t0 + sr_scaled_steps(dtdx, dx) +
+        const int32_t t_fixed = (int32_t)(t_start + sr_scaled_steps(dtdx, dx) +
                                                sr_scaled_steps(dtdy, dy));
         const int32_t span_dsdx = sr_scaled_derivative(dsdx);
         const int32_t span_dtdx = sr_scaled_derivative(dtdx);
 #endif
-        rdp_span_work work;
+        rdp_span work;
 
-        pipeline_setup_rectangle_span((int)rect.x0,
+        raster_setup_rectangle_span((int)rect.x0,
                                       (int)rect.x1,
                                       (int)y,
                                       s_fixed,
@@ -791,7 +978,12 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
          * down to a hardware column exactly. */
         work.texture_step_shift = (uint8_t)SR_SCALE_LOG2;
 #endif
-        sr_result result = pipeline_render_span(memory, &primitive, &work);
+        if (copy) {
+            work.dsdx_fixed = dsdx;
+            work.dtdx_fixed = dtdx;
+            work.texture_step_shift = (uint8_t)SR_SCALE_LOG2;
+        }
+        sr_result result = kernel_render_span(memory, &primitive, &work);
         if (result != SR_OK) {
             return result;
         }
@@ -807,13 +999,30 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
 {
     raster_rect rect;
 
-    if (cmd->id == RDP_CMD_TEXTURE_RECTANGLE || cmd->id == RDP_CMD_TEXTURE_RECTANGLE_FLIP) {
+    /* Fill_Rect in copy mode runs the copy pipe with all-zero texture
+     * attributes (tile 0, s = t = 0, no derivatives), which decode_rect
+     * leaves in place; they are not the ones a previous command latched. */
+    const bool texture_rect = cmd->id == RDP_CMD_TEXTURE_RECTANGLE ||
+                              cmd->id == RDP_CMD_TEXTURE_RECTANGLE_FLIP;
+    const bool fill_cycle = state->other_modes.cycle_type == RDP_CYCLE_FILL;
+    if ((texture_rect && !fill_cycle) ||
+        (cmd->id == RDP_CMD_FILL_RECTANGLE &&
+         state->other_modes.cycle_type == RDP_CYCLE_COPY)) {
         return submit_texture_rectangle(memory, tmem, state, cmd);
     }
 
-    if (cmd->id != RDP_CMD_FILL_RECTANGLE) {
+    /* In fill mode a Texture_Rectangle is drawn like a Fill_Rect: the fill
+     * pipe writes the fill colour over the same bounds and ignores the
+     * texture. */
+    if (!texture_rect && cmd->id != RDP_CMD_FILL_RECTANGLE) {
         return SR_OK;
     }
+    /* Keep the command-global byte latch on the lead worker. */
+    const bool ordered_hidden = state->color_image.size == RDP_SIZE_8BPP;
+    if (ordered_hidden && state->worker_stride > 1u &&
+        state->worker_offset != 0u)
+        return SR_OK;
+    clear_hidden_latch_phases(memory, state);
 
     rect.x0 = cmd->decoded.rect.x0;
     rect.y0 = cmd->decoded.rect.y0;
@@ -832,40 +1041,56 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
     if (state->other_modes.cycle_type != RDP_CYCLE_FILL &&
         state->other_modes.cycle_type != RDP_CYCLE_COPY) {
         rdp_primitive_state primitive;
-        pipeline_compile_color_rectangle(&primitive, state, tmem);
+        primitive_compile_color_rectangle(&primitive, state, tmem);
         raster_rect_coverage rect_coverage;
         rectangle_coverage_setup(&rect_coverage, state, &cmd->decoded.rect);
         const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
         const uint32_t offset = state->worker_offset;
         scale_rect(&rect);
         for (uint32_t y = rect.y0; y <= rect.y1; y++) {
+            if (!scissor_accepts_raster_y(state, y)) {
+                continue;
+            }
             if ((y % stride) != offset) {
                 continue;
             }
-            rdp_span_work work;
-            pipeline_setup_rectangle_span((int)rect.x0, (int)rect.x1, (int)y,
+            rdp_span work;
+            raster_setup_rectangle_span((int)rect.x0, (int)rect.x1, (int)y,
                                           0, 0, 0, 0, &work);
             rectangle_coverage_for_y(&work.coverage, &rect_coverage, y);
-            const sr_result result = pipeline_render_span(memory, &primitive, &work);
+            const sr_result result = kernel_render_span(memory, &primitive, &work);
             if (result != SR_OK) return result;
         }
         return SR_OK;
     }
 
     rdp_framebuffer_state framebuffer;
-    pipeline_compile_framebuffer(&framebuffer, state);
+    primitive_compile_framebuffer(&framebuffer, state);
     /* Fill takes raster coordinates like every other render path, so each
      * sample of a covered hardware pixel is filled in its own right. A no-op at
      * scale 1, where the two grids are the same. */
     scale_rect(&rect);
+    if (state->scissor_field) {
+        for (uint32_t y = rect.y0; y <= rect.y1; y++) {
+            if (!scissor_accepts_raster_y(state, y)) {
+                continue;
+            }
+            const sr_result result = framebuffer_fill_rect(
+                memory, &framebuffer, rect.x0, y, rect.x1, y,
+                ordered_hidden ? 0u : state->worker_offset,
+                ordered_hidden ? 1u : state->worker_stride);
+            if (result != SR_OK) return result;
+        }
+        return SR_OK;
+    }
     return framebuffer_fill_rect(memory,
                                  &framebuffer,
                                  rect.x0,
                                  rect.y0,
-                                 rect.x1,
-                                 rect.y1,
-                                 state->worker_offset,
-                                 state->worker_stride);
+                                  rect.x1,
+                                  rect.y1,
+                                  ordered_hidden ? 0u : state->worker_offset,
+                                  ordered_hidden ? 1u : state->worker_stride);
 }
 
 sr_result raster_submit_rectangle(sr_memory *memory,
@@ -874,4 +1099,341 @@ sr_result raster_submit_rectangle(sr_memory *memory,
                                   const rdp_command *cmd)
 {
     return raster_submit_rectangle_internal(memory, tmem, state, cmd);
+}
+
+/*
+ * Span-buffer stale read. The command processor runs ahead of the pixel
+ * pipeline: a span of W columns at cyc cycles per pixel takes
+ * L = max(cyc*W + cyc - 1, 4) clocks, and the processor leads by
+ * D = min(3L - 2, 25). When D > L, a rectangle's framebuffer reads precede its
+ * predecessor's commit of the same pixels and see the image from before the
+ * predecessor ran, so a stack of repeats advances every other primitive.
+ * Only the measured shape is modelled: identical single-row 1-/2-cycle
+ * Fill_Rects issued back to back into a 16bpp image with image_read set and
+ * atomic_prim clear. Returns the samples of the footprint this worker renders,
+ * or 0 when the rectangle is not eligible.
+ */
+static uint32_t rect_stale_footprint(const sr_memory *memory, const rdp_state *state,
+                                     const rdp_command *cmd, uint32_t *slots,
+                                     uint32_t *samples)
+{
+    const rdp_other_modes *modes = &state->other_modes;
+    const rdp_rect_cmd *r = &cmd->decoded.rect;
+    if ((modes->cycle_type != RDP_CYCLE_1 && modes->cycle_type != RDP_CYCLE_2) ||
+        !modes->image_read || modes->atomic_prim ||
+        state->color_image.size != RDP_SIZE_16BPP)
+        return 0u;
+    const uint32_t w = (uint32_t)(r->xl >> 2) - (uint32_t)(r->xh >> 2);
+    const uint32_t h = (uint32_t)(r->yl >> 2) - (uint32_t)(r->yh >> 2);
+    const uint32_t cyc = modes->cycle_type == RDP_CYCLE_2 ? 2u : 1u;
+    const uint32_t span = cyc * w + cyc - 1u;
+    const uint32_t l = span < 4u ? 4u : span;
+    const uint32_t d = 3u * l - 2u < 25u ? 3u * l - 2u : 25u;
+    if (h != 1u || w < 1u || w > 32u || d <= l) return 0u;
+
+    raster_rect rect = { .x0 = r->x0, .y0 = r->y0, .x1 = r->x1, .y1 = r->y1 };
+    if (!clip_rect_to_scissor(&rect, state)) return 0u;
+    scale_rect(&rect);
+    rdp_framebuffer_state framebuffer;
+    primitive_compile_framebuffer(&framebuffer, state);
+    const uint32_t stride = state->worker_stride ? state->worker_stride : 1u;
+    uint32_t count = 0u;
+    for (uint32_t y = rect.y0; y <= rect.y1; y++) {
+        if (!scissor_accepts_raster_y(state, y) || (y % stride) != state->worker_offset)
+            continue;
+        for (uint32_t x = rect.x0; x <= rect.x1; x++) {
+            const uint32_t slot = framebuffer_slot(memory, &framebuffer, x, y);
+            if (slot == FB_SLOT_NONE) continue;
+            if (count == RDP_RECT_STALE_MAX) return 0u;
+            slots[count] = slot;
+            samples[count] = sr_sample_of(x, y);
+            count++;
+        }
+    }
+    return count;
+}
+
+sr_result raster_submit_fill_rectangle(sr_memory *memory, tmem_state *tmem,
+                                       rdp_state *state, const rdp_command *cmd)
+{
+    rdp_rect_stale *stale = &state->rect_stale;
+    uint32_t slots[RDP_RECT_STALE_MAX], samples[RDP_RECT_STALE_MAX];
+    const uint32_t count = memory
+        ? rect_stale_footprint(memory, state, cmd, slots, samples) : 0u;
+    if (count == 0u) {
+        stale->valid = false;
+        return raster_submit_rectangle(memory, tmem, state, cmd);
+    }
+    const bool repeat = stale->valid && stale->count == count &&
+        stale->words[0] == cmd->words[0] && stale->words[1] == cmd->words[1];
+    uint16_t image[RDP_RECT_STALE_MAX];
+    for (uint32_t i = 0; i < count; i++)
+        image[i] = (uint16_t)framebuffer_load_raw(memory, RDP_SIZE_16BPP,
+                                                  slots[i], samples[i]);
+    /* A repeat reads its predecessor's pre-image: put it back, draw over it,
+     * and pass the predecessor's output on as the next repeat's pre-image. */
+    if (repeat)
+        for (uint32_t i = 0; i < count; i++)
+            framebuffer_store_raw(memory, RDP_SIZE_16BPP, slots[i], stale->pre[i],
+                                  samples[i]);
+    const sr_result result = raster_submit_rectangle(memory, tmem, state, cmd);
+    stale->valid = true;
+    stale->count = count;
+    stale->words[0] = cmd->words[0];
+    stale->words[1] = cmd->words[1];
+    memcpy(stale->pre, image, count * sizeof(image[0]));
+    return result;
+}
+
+/* The attribute latch of scanline y: its value at the major edge pixel, which
+ * is returned in base_x_out. The same arithmetic as interpolate_attribute,
+ * kept apart so that function's per-span inlining is untouched; only the
+ * TEXEL1 peek calls this. */
+static __attribute__((noinline)) int64_t interpolate_attribute_line(const raster_decoded_triangle *decoded,
+                                          int32_t base,
+                                          int32_t ddx,
+                                          int32_t dde,
+                                          int32_t ddy,
+                                          int y,
+                                          bool suppress_x,
+                                          int *base_x_out)
+{
+    const bool sign_dxhdy = decoded->position.dxhdy < 0;
+    const bool do_offset = sign_dxhdy == decoded->position.flip;
+    /* Both of these model hardware quantisations, so they snap at hardware
+     * precision and the result is carried back into raster units. Snapping the
+     * scaled value directly quantises to a fraction of a scanline and shifts
+     * every attribute by a raster row for half of all triangles. */
+    const int y_base = sr_shift_scaled(decoded->position.yh, 2u);
+    const int dy = y - y_base;
+    /* The offset latches the varyings at the last sub-row of the HARDWARE
+     * scanline, so the count of sub-rows scales with the resolution. */
+    const int ldflag = do_offset ? sr_hardware_subrows(3) : 0;
+    const int subpixel_steps = (y << 2) + ldflag -
+                               sr_snap_scaled(decoded->position.yh, 2u);
+    /* X advances at quarter-pixel precision and truncates the slope on every
+     * step. A direct dy*dxhdy reconstruction can cross an attribute boundary
+     * even when the covered pixels are otherwise identical. */
+    int64_t xh = (decoded->position.xh & ~1) +
+                 (int64_t)subpixel_steps * ((decoded->position.dxhdy >> 2) & ~1);
+    int32_t diff = 0;
+
+    if (do_offset) {
+        /* Three quarters of a HARDWARE scanline, and deliberately not scaled.
+         * The offset it corrects for is expressed in the x nudge above, which
+         * is scaled instead; scaling both would apply it twice. */
+        const int32_t ddeh = dde & ~0x1ff;
+        const int32_t ddyh = ddy & ~0x1ff;
+        diff = ddeh - (ddeh >> 2) - ddyh + (ddyh >> 2);
+    }
+
+    const int base_x = (int)(xh >> 16);
+    const int xfrac = suppress_x ? 0 : (int)((xh >> 8) & 0xff);
+    /* dy and (x - base_x) count raster steps, which are fractions of the
+     * hardware step these derivatives describe. sr_scaled_steps keeps the whole
+     * hardware steps at full precision instead of halving the derivative up
+     * front and losing a bit on every one of them. xfrac is a fraction of a
+     * raster pixel, so its correction uses the per-raster-step derivative. */
+    int64_t value = (int64_t)base + sr_scaled_steps(dde, dy);
+    value = ((value & ~0x1ffll) + diff -
+             (int64_t)xfrac * ((sr_scaled_derivative(ddx) >> 8) & ~1)) & ~0x3ffll;
+    *base_x_out = base_x;
+    return value;
+}
+
+static int32_t interpolate_attribute(const raster_decoded_triangle *decoded,
+                                     int32_t base,
+                                     int32_t ddx,
+                                     int32_t dde,
+                                     int32_t ddy,
+                                     int x,
+                                     int y,
+                                     bool truncate_dx,
+                                     bool suppress_x)
+{
+    const bool sign_dxhdy = decoded->position.dxhdy < 0;
+    const bool do_offset = sign_dxhdy == decoded->position.flip;
+    /* Both of these model hardware quantisations, so they snap at hardware
+     * precision and the result is carried back into raster units. Snapping the
+     * scaled value directly quantises to a fraction of a scanline and shifts
+     * every attribute by a raster row for half of all triangles. */
+    const int y_base = sr_shift_scaled(decoded->position.yh, 2u);
+    const int dy = y - y_base;
+    /* The offset latches the varyings at the last sub-row of the HARDWARE
+     * scanline, so the count of sub-rows scales with the resolution. */
+    const int ldflag = do_offset ? sr_hardware_subrows(3) : 0;
+    const int subpixel_steps = (y << 2) + ldflag -
+                               sr_snap_scaled(decoded->position.yh, 2u);
+    /* X advances at quarter-pixel precision and truncates the slope on every
+     * step. A direct dy*dxhdy reconstruction can cross an attribute boundary
+     * even when the covered pixels are otherwise identical. */
+    int64_t xh = (decoded->position.xh & ~1) +
+                 (int64_t)subpixel_steps * ((decoded->position.dxhdy >> 2) & ~1);
+    int32_t diff = 0;
+
+    if (do_offset) {
+        /* Three quarters of a HARDWARE scanline, and deliberately not scaled.
+         * The offset it corrects for is expressed in the x nudge above, which
+         * is scaled instead; scaling both would apply it twice. */
+        const int32_t ddeh = dde & ~0x1ff;
+        const int32_t ddyh = ddy & ~0x1ff;
+        diff = ddeh - (ddeh >> 2) - ddyh + (ddyh >> 2);
+    }
+
+    const int base_x = (int)(xh >> 16);
+    const int xfrac = suppress_x ? 0 : (int)((xh >> 8) & 0xff);
+    /* dy and (x - base_x) count raster steps, which are fractions of the
+     * hardware step these derivatives describe. sr_scaled_steps keeps the whole
+     * hardware steps at full precision instead of halving the derivative up
+     * front and losing a bit on every one of them. xfrac is a fraction of a
+     * raster pixel, so its correction uses the per-raster-step derivative. */
+    int64_t value = (int64_t)base + sr_scaled_steps(dde, dy);
+    value = ((value & ~0x1ffll) + diff -
+             (int64_t)xfrac * ((sr_scaled_derivative(ddx) >> 8) & ~1)) & ~0x3ffll;
+    /* Integer displacement from the attribute latch uses the quantized step
+     * when travelling in its forward direction. A reverse traversal retains
+     * the decoded derivative, matching the subsequent per-pixel steps. */
+    const int32_t x_step = truncate_dx ? ddx & ~0x1f : ddx;
+    if (!suppress_x)
+        value += sr_scaled_steps(x_step, (int64_t)(x - base_x));
+    return (int32_t)(uint32_t)value;
+}
+
+/*
+ * The end-of-span TEXEL1 peek (see rdp_span). The span length counts from the
+ * attribute latch to the far end in walking order; the next scanline is live
+ * when it produces a span of its own. next_cursor is positioned at y + 1.
+ */
+static void raster_setup_texel1_peek(const rdp_primitive_state *primitive,
+                                     const rdp_state *state,
+                                     const raster_edge_cursor *next_cursor,
+                                     int y,
+                                     int yl,
+                                     rdp_span *work)
+{
+    const raster_decoded_triangle *decoded = &primitive->triangle;
+    int base_x;
+    (void)interpolate_attribute_line(decoded, decoded->texture.s, decoded->texture.dsdx,
+                                     decoded->texture.dsde, decoded->texture.dsdy,
+                                     y, false, &base_x);
+    const int length = decoded->position.flip ? work->x_end - base_x
+                                              : base_x - work->x_begin;
+    const int next_y = y + 1;
+    raster_span next;
+    if (length < 8 || next_y >= yl ||
+        !scissor_accepts_raster_y(state, (uint32_t)next_y) ||
+        !triangle_span_for_y(&decoded->position, state, next_cursor, next_y, &next))
+        return;
+    work->texel1_peek = true;
+    work->peek_s = (int32_t)(uint32_t)interpolate_attribute_line(decoded,
+        decoded->texture.s, decoded->texture.dsdx, decoded->texture.dsde,
+        decoded->texture.dsdy, next_y, false, &base_x);
+    work->peek_t = (int32_t)(uint32_t)interpolate_attribute_line(decoded,
+        decoded->texture.t, decoded->texture.dtdx, decoded->texture.dtde,
+        decoded->texture.dtdy, next_y, false, &base_x);
+    if (primitive->texture.perspective)
+        work->peek_w = (int32_t)(uint32_t)interpolate_attribute_line(decoded,
+            decoded->texture.w, decoded->texture.dwdx, decoded->texture.dwde,
+            decoded->texture.dwdy, next_y, false, &base_x);
+}
+
+void raster_setup_triangle_span(const rdp_primitive_state *primitive,
+                                  int x_begin,
+                                  int x_end,
+                                  int y,
+                                  rdp_span *work)
+{
+    if (!primitive || !work) {
+        return;
+    }
+
+    const raster_decoded_triangle *decoded = &primitive->triangle;
+    memset(work, 0, sizeof(*work));
+    work->x_begin = x_begin;
+    work->x_end = x_end;
+    work->y = y;
+    work->coverage.full_x0 = x_begin;
+    work->coverage.full_x1 = x_end;
+    /* Default: the whole span counts as fully covered, so the per-sample edges
+     * are unreachable and carry the empty interval. Callers that have real edge
+     * data overwrite work->coverage wholesale. */
+    for (uint32_t row = 0; row < 4u; row++) {
+        work->coverage.left[row] = RASTER_COVERAGE_NEVER_LEFT;
+        work->coverage.right[row] = RASTER_COVERAGE_NEVER_RIGHT;
+    }
+
+    if (decoded->has_depth) {
+        /* Preserve the endpoint at which the fixed-point depth latch is
+         * evaluated. Reconstructing the opposite endpoint directly is
+         * algebraically equivalent, but changes results after quantization. */
+        const int anchor_x = decoded->position.flip ? x_begin : x_end;
+        const int32_t anchor = interpolate_attribute(decoded,
+                                                     decoded->depth.z,
+                                                     decoded->depth.dzdx,
+                                                     decoded->depth.dzde,
+                                                     decoded->depth.dzdy,
+                                                     anchor_x,
+                                                     y,
+                                                     decoded->position.flip,
+                                                     false);
+        work->depth_fixed = decoded->position.flip ? anchor :
+            (int32_t)((uint32_t)anchor -
+                (uint32_t)sr_scaled_steps(decoded->depth.dzdx,
+                                          (int64_t)(x_end - x_begin)));
+    }
+
+    if (decoded->has_texture &&
+        (primitive->color.needs_texel0 || primitive->color.needs_texel1 ||
+         primitive->color.needs_lod_fraction ||
+         primitive->color.cycle_type == RDP_CYCLE_COPY)) {
+        const bool copy = primitive->color.cycle_type == RDP_CYCLE_COPY;
+        work->s_fixed = interpolate_attribute(decoded, decoded->texture.s,
+                                              decoded->texture.dsdx,
+                                              decoded->texture.dsde,
+                                              decoded->texture.dsdy,
+                                              x_begin, y, true, copy);
+        work->t_fixed = interpolate_attribute(decoded, decoded->texture.t,
+                                              decoded->texture.dtdx,
+                                              decoded->texture.dtde,
+                                              decoded->texture.dtdy,
+                                              x_begin, y, true, copy);
+        if (primitive->texture.perspective) {
+            work->w_fixed = interpolate_attribute(decoded, decoded->texture.w,
+                                                  decoded->texture.dwdx,
+                                                  decoded->texture.dwde,
+                                                  decoded->texture.dwdy,
+                                                  x_begin, y, true, copy);
+        }
+    }
+
+    if (decoded->has_shade) {
+        work->shade = decoded->shade;
+        work->shade.r = interpolate_attribute(decoded, work->shade.r, work->shade.drdx, work->shade.drde, work->shade.drdy, x_begin, y, true, false);
+        work->shade.g = interpolate_attribute(decoded, work->shade.g, work->shade.dgdx, work->shade.dgde, work->shade.dgdy, x_begin, y, true, false);
+        work->shade.b = interpolate_attribute(decoded, work->shade.b, work->shade.dbdx, work->shade.dbde, work->shade.dbdy, x_begin, y, true, false);
+        work->shade.a = interpolate_attribute(decoded, work->shade.a, work->shade.dadx, work->shade.dade, work->shade.dady, x_begin, y, true, false);
+    }
+}
+
+void raster_setup_rectangle_span(int x_begin,
+                                   int x_end,
+                                   int y,
+                                   int32_t s_fixed,
+                                   int32_t t_fixed,
+                                   int32_t dsdx_fixed,
+                                   int32_t dtdx_fixed,
+                                   rdp_span *work)
+{
+    if (!work) {
+        return;
+    }
+
+    memset(work, 0, sizeof(*work));
+    work->x_begin = x_begin;
+    work->x_end = x_end;
+    work->y = y;
+    work->s_fixed = s_fixed;
+    work->t_fixed = t_fixed;
+    work->dsdx_fixed = dsdx_fixed;
+    work->dtdx_fixed = dtdx_fixed;
 }

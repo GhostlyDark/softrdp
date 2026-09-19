@@ -6,12 +6,10 @@
  */
 
 #include "rdp_commands.h"
+#include <string.h>
 #include "rdp_memory.h"
 #include "raster.h"
 #include "tmem.h"
-#include "combiner.h"
-#include "blender.h"
-#include "pipeline.h"
 
 static rdp_color color_from_word(uint32_t word)
 {
@@ -103,10 +101,13 @@ static void decode_set_scissor(rdp_set_scissor_cmd *cmd, uint32_t w0, uint32_t w
     cmd->y0 = (uint16_t)(w0 & 0xfffu);
     cmd->x1 = (uint16_t)((w1 >> 12) & 0xfffu);
     cmd->y1 = (uint16_t)(w1 & 0xfffu);
+    cmd->field = ((w1 >> 25) & 1u) != 0u;
+    cmd->keep_odd = ((w1 >> 24) & 1u) != 0u;
 }
 
 static void decode_set_other_modes(rdp_other_modes *modes, uint32_t w0, uint32_t w1)
 {
+    modes->atomic_prim = (w0 & (1u << 23)) != 0;
     modes->cycle_type = (rdp_cycle_type)((w0 >> 20) & 3u);
     modes->perspective = (w0 & (1u << 19)) != 0;
     modes->detail_lod = (w0 & (1u << 18)) != 0;
@@ -152,6 +153,9 @@ static void decode_set_tile(rdp_set_tile_cmd *tile, uint32_t w0, uint32_t w1)
     tile->mask_s = (uint8_t)((w1 >> 4) & 15u);
     tile->mirror_s = (uint8_t)((w1 >> 8) & 1u);
     tile->clamp_s = (uint8_t)((w1 >> 9) & 1u);
+    /* Masks wider than 10 bits act as 10. */
+    if (tile->mask_s > 10u) tile->mask_s = 10u;
+    if (tile->mask_t > 10u) tile->mask_t = 10u;
 }
 
 static void decode_set_tile_size(rdp_set_tile_size_cmd *tile, uint32_t w0, uint32_t w1)
@@ -277,7 +281,10 @@ sr_result rdp_execute_command(sr_memory *memory,
      * compiled primitive depends on, so drop the per-worker compile cache.
      * Triangle draws refresh it themselves. */
     if (cmd->id < RDP_CMD_FILL_TRIANGLE || cmd->id > RDP_CMD_SHADE_TEXTURE_ZBUFFER_TRIANGLE)
-        pipeline_compile_cache_invalidate();
+        primitive_cache_invalidate();
+    /* A stale read needs its predecessor issued immediately before it. */
+    if (cmd->id != RDP_CMD_FILL_RECTANGLE)
+        state->rect_stale.valid = false;
 
     switch (cmd->id) {
     case RDP_CMD_NO_OP:
@@ -297,9 +304,17 @@ sr_result rdp_execute_command(sr_memory *memory,
     case RDP_CMD_SET_MASK_IMAGE:
         state->depth_image_address = cmd->decoded.set_mask_image.address & (memory->rdram_size - 1u);
         return SR_OK;
-    case RDP_CMD_SET_SCISSOR:                     state->scissor_x0 = cmd->decoded.set_scissor.x0; state->scissor_y0 = cmd->decoded.set_scissor.y0; state->scissor_x1 = cmd->decoded.set_scissor.x1; state->scissor_y1 = cmd->decoded.set_scissor.y1; return SR_OK;
+    case RDP_CMD_SET_SCISSOR:
+        state->scissor_x0 = cmd->decoded.set_scissor.x0;
+        state->scissor_y0 = cmd->decoded.set_scissor.y0;
+        state->scissor_x1 = cmd->decoded.set_scissor.x1;
+        state->scissor_y1 = cmd->decoded.set_scissor.y1;
+        state->scissor_field = cmd->decoded.set_scissor.field;
+        state->scissor_keep_odd = cmd->decoded.set_scissor.keep_odd;
+        return SR_OK;
     case RDP_CMD_SET_OTHER_MODES:
         state->other_modes = cmd->decoded.set_other_modes;
+        state->key_enable = (cmd->words[0] & (1u << 8)) != 0u;
         rdp_blender_decode(&state->blender, cmd->words[1]);
         return SR_OK;
 
@@ -331,10 +346,13 @@ sr_result rdp_execute_command(sr_memory *memory,
         state->key_scale.g = cmd->decoded.set_key.scale.g;
         state->key_center.b = cmd->decoded.set_key.center.b;
         state->key_scale.b = cmd->decoded.set_key.scale.b;
+        state->key_width[1] = (uint16_t)((cmd->words[0] >> 12) & 0xfffu);
+        state->key_width[2] = (uint16_t)(cmd->words[0] & 0xfffu);
         return SR_OK;
     case RDP_CMD_SET_KEY_R:
         state->key_center.r = cmd->decoded.set_key.center.r;
         state->key_scale.r = cmd->decoded.set_key.scale.r;
+        state->key_width[0] = (uint16_t)((cmd->words[1] >> 16) & 0xfffu);
         return SR_OK;
 
     case RDP_CMD_FILL_TRIANGLE:
@@ -347,8 +365,8 @@ sr_result rdp_execute_command(sr_memory *memory,
     case RDP_CMD_SHADE_TEXTURE_ZBUFFER_TRIANGLE:  state->primitive_counter++; return raster_submit_triangle(memory, tmem, state, cmd);
 
     case RDP_CMD_TEXTURE_RECTANGLE:
-    case RDP_CMD_TEXTURE_RECTANGLE_FLIP:
-    case RDP_CMD_FILL_RECTANGLE:                  state->primitive_counter++; return raster_submit_rectangle(memory, tmem, state, cmd);
+    case RDP_CMD_TEXTURE_RECTANGLE_FLIP:          state->primitive_counter++; return raster_submit_rectangle(memory, tmem, state, cmd);
+    case RDP_CMD_FILL_RECTANGLE:                  state->primitive_counter++; return raster_submit_fill_rectangle(memory, tmem, state, cmd);
 
     case RDP_CMD_LOAD_BLOCK: {
         rdp_tile *tile = &state->tiles[cmd->decoded.load.tile_index];
@@ -393,5 +411,192 @@ sr_result rdp_execute_command(sr_memory *memory,
     }
 
     default:                                      return SR_ERROR_BAD_COMMAND;
+    }
+}
+
+static rdp_combiner_source decode_rgb_a(uint32_t code)
+{
+    static const uint8_t sources[8] = {
+        RDP_COMBINER_COMBINED_RGB, RDP_COMBINER_TEXEL0_RGB,
+        RDP_COMBINER_TEXEL1_RGB, RDP_COMBINER_PRIMITIVE_RGB,
+        RDP_COMBINER_SHADE_RGB, RDP_COMBINER_ENVIRONMENT_RGB,
+        RDP_COMBINER_ONE, RDP_COMBINER_NOISE
+    };
+    return code < 8u ? (rdp_combiner_source)sources[code] : RDP_COMBINER_ZERO;
+}
+static rdp_combiner_source decode_rgb_b(uint32_t code)
+{
+    static const uint8_t sources[8] = {
+        RDP_COMBINER_COMBINED_RGB, RDP_COMBINER_TEXEL0_RGB,
+        RDP_COMBINER_TEXEL1_RGB, RDP_COMBINER_PRIMITIVE_RGB,
+        RDP_COMBINER_SHADE_RGB, RDP_COMBINER_ENVIRONMENT_RGB,
+        RDP_COMBINER_KEY_CENTER, RDP_COMBINER_K4
+    };
+    return code < 8u ? (rdp_combiner_source)sources[code] : RDP_COMBINER_ZERO;
+}
+
+static rdp_combiner_source decode_rgb_c(uint32_t code)
+{
+    static const uint8_t sources[16] = {
+        RDP_COMBINER_COMBINED_RGB, RDP_COMBINER_TEXEL0_RGB,
+        RDP_COMBINER_TEXEL1_RGB, RDP_COMBINER_PRIMITIVE_RGB,
+        RDP_COMBINER_SHADE_RGB, RDP_COMBINER_ENVIRONMENT_RGB,
+        RDP_COMBINER_KEY_SCALE, RDP_COMBINER_COMBINED_ALPHA,
+        RDP_COMBINER_TEXEL0_ALPHA, RDP_COMBINER_TEXEL1_ALPHA,
+        RDP_COMBINER_PRIMITIVE_ALPHA, RDP_COMBINER_SHADE_ALPHA,
+        RDP_COMBINER_ENVIRONMENT_ALPHA, RDP_COMBINER_LOD_FRACTION,
+        RDP_COMBINER_PRIMITIVE_LOD_FRACTION, RDP_COMBINER_K5
+    };
+    return code < 16u ? (rdp_combiner_source)sources[code] : RDP_COMBINER_ZERO;
+}
+
+static rdp_combiner_source decode_rgb_d(uint32_t code)
+{
+    static const uint8_t sources[8] = {
+        RDP_COMBINER_COMBINED_RGB, RDP_COMBINER_TEXEL0_RGB,
+        RDP_COMBINER_TEXEL1_RGB, RDP_COMBINER_PRIMITIVE_RGB,
+        RDP_COMBINER_SHADE_RGB, RDP_COMBINER_ENVIRONMENT_RGB,
+        RDP_COMBINER_ONE, RDP_COMBINER_ZERO
+    };
+    return (rdp_combiner_source)sources[code & 7u];
+}
+
+static rdp_combiner_source decode_alpha_abd(uint32_t code)
+{
+    static const uint8_t sources[8] = {
+        RDP_COMBINER_COMBINED_ALPHA, RDP_COMBINER_TEXEL0_ALPHA,
+        RDP_COMBINER_TEXEL1_ALPHA, RDP_COMBINER_PRIMITIVE_ALPHA,
+        RDP_COMBINER_SHADE_ALPHA, RDP_COMBINER_ENVIRONMENT_ALPHA,
+        RDP_COMBINER_ONE, RDP_COMBINER_ZERO
+    };
+    return (rdp_combiner_source)sources[code & 7u];
+}
+
+static rdp_combiner_source decode_alpha_c(uint32_t code)
+{
+    static const uint8_t sources[8] = {
+        RDP_COMBINER_LOD_FRACTION, RDP_COMBINER_TEXEL0_ALPHA,
+        RDP_COMBINER_TEXEL1_ALPHA, RDP_COMBINER_PRIMITIVE_ALPHA,
+        RDP_COMBINER_SHADE_ALPHA, RDP_COMBINER_ENVIRONMENT_ALPHA,
+        RDP_COMBINER_PRIMITIVE_LOD_FRACTION, RDP_COMBINER_ZERO
+    };
+    return (rdp_combiner_source)sources[code & 7u];
+}
+
+static uint8_t source_mask(rdp_combiner_source source)
+{
+    switch (source) {
+    case RDP_COMBINER_TEXEL0_RGB:
+    case RDP_COMBINER_TEXEL0_ALPHA: return RDP_COMBINER_INPUT_TEXEL0;
+    case RDP_COMBINER_TEXEL1_RGB:
+    case RDP_COMBINER_TEXEL1_ALPHA: return RDP_COMBINER_INPUT_TEXEL1;
+    case RDP_COMBINER_SHADE_RGB:
+    case RDP_COMBINER_SHADE_ALPHA:  return RDP_COMBINER_INPUT_SHADE;
+    case RDP_COMBINER_LOD_FRACTION: return RDP_COMBINER_INPUT_LOD_FRACTION;
+    default:                        return 0u;
+    }
+}
+
+static void finish_program(rdp_combiner_program *program)
+{
+    program->input_mask = 0u;
+    for (uint32_t cycle = 0; cycle < 2u; cycle++) {
+        const uint8_t *sources = (const uint8_t *)&program->cycle[cycle];
+        for (uint32_t i = 0; i < sizeof(program->cycle[cycle]); i++) {
+            program->input_mask |= source_mask((rdp_combiner_source)sources[i]);
+        }
+    }
+}
+
+void rdp_combiner_decode(rdp_combiner_program *program, uint32_t w0, uint32_t w1)
+{
+    if (!program) return;
+    rdp_combiner_cycle *c0 = &program->cycle[0];
+    rdp_combiner_cycle *c1 = &program->cycle[1];
+
+    c0->rgb_a = decode_rgb_a((w0 >> 20) & 0xfu);
+    c0->rgb_c = decode_rgb_c((w0 >> 15) & 0x1fu);
+    c0->alpha_a = decode_alpha_abd((w0 >> 12) & 7u);
+    c0->alpha_c = decode_alpha_c((w0 >> 9) & 7u);
+    c1->rgb_a = decode_rgb_a((w0 >> 5) & 0xfu);
+    c1->rgb_c = decode_rgb_c(w0 & 0x1fu);
+    c0->rgb_b = decode_rgb_b((w1 >> 28) & 0xfu);
+    c1->rgb_b = decode_rgb_b((w1 >> 24) & 0xfu);
+    c1->alpha_a = decode_alpha_abd((w1 >> 21) & 7u);
+    c1->alpha_c = decode_alpha_c((w1 >> 18) & 7u);
+    c0->rgb_d = decode_rgb_d((w1 >> 15) & 7u);
+    c0->alpha_b = decode_alpha_abd((w1 >> 12) & 7u);
+    c0->alpha_d = decode_alpha_abd((w1 >> 9) & 7u);
+    c1->rgb_d = decode_rgb_d((w1 >> 6) & 7u);
+    c1->alpha_b = decode_alpha_abd((w1 >> 3) & 7u);
+    c1->alpha_d = decode_alpha_abd(w1 & 7u);
+    finish_program(program);
+}
+
+void rdp_combiner_make_passthrough(rdp_combiner_program *program,
+                                   rdp_combiner_source rgb,
+                                   rdp_combiner_source alpha)
+{
+    if (!program) return;
+    memset(program, 0, sizeof(*program));
+    /* Through the add input, not a multiply by ONE. The hardware C selector has
+     * no ONE encoding, and 0x100 in the multiplier is -256 to the sign rule the
+     * real combiner applies there; the add input reaches the same result with
+     * an operand the hardware could actually produce. */
+    for (uint32_t i = 0; i < 2u; i++) {
+        program->cycle[i].rgb_d = (uint8_t)rgb;
+        program->cycle[i].alpha_d = (uint8_t)alpha;
+    }
+    finish_program(program);
+}
+
+static uint8_t compile_cycle(const rdp_blender_cycle *cycle)
+{
+    /* These are common RDP fog equations. Keeping them as compiled
+     * blender operations removes four selector branches from every fogged
+     * fragment without creating a separate rendering path. */
+    if (cycle->color_a == 3u && cycle->factor_a == 2u &&
+        cycle->color_b == 0u && cycle->factor_b == 0u)
+        return RDP_BLEND_OP_FOG_SHADE_ALPHA;
+    if (cycle->color_a == 0u && cycle->factor_a == 1u &&
+        cycle->color_b == 3u && cycle->factor_b == 0u)
+        return RDP_BLEND_OP_FOG_ALPHA;
+    if (cycle->color_a == 3u && cycle->factor_a == 1u &&
+        cycle->color_b == 0u && cycle->factor_b == 0u)
+        return RDP_BLEND_OP_FOG_CONSTANT_ALPHA;
+    if (cycle->color_a == 0u && cycle->factor_a == 3u &&
+        cycle->color_b == 0u && cycle->factor_b == 2u)
+        return RDP_BLEND_OP_PIXEL_PASSTHROUGH;
+    if (cycle->color_a == 0u && cycle->factor_a == 0u &&
+        cycle->color_b == 1u && cycle->factor_b == 0u)
+        return RDP_BLEND_OP_PIXEL_OVER_MEMORY;
+    if (cycle->color_a == 0u && cycle->factor_a == 0u &&
+        cycle->color_b == 1u && cycle->factor_b == 1u)
+        return RDP_BLEND_OP_PIXEL_MEMORY_ALPHA;
+    return RDP_BLEND_OP_GENERIC;
+}
+
+static uint8_t cycle_input_mask(const rdp_blender_cycle *cycle)
+{
+    uint8_t mask = 0u;
+    if (cycle->color_a == 1u || cycle->color_b == 1u || cycle->factor_b == 1u)
+        mask |= RDP_BLENDER_INPUT_MEMORY;
+    if (cycle->color_a == 3u || cycle->color_b == 3u || cycle->factor_a == 1u)
+        mask |= RDP_BLENDER_INPUT_FOG;
+    if (cycle->factor_a == 2u)
+        mask |= RDP_BLENDER_INPUT_SHADE_ALPHA;
+    return mask;
+}
+
+void rdp_blender_decode(rdp_blender_program *p, uint32_t w1)
+{
+    if (!p) return;
+    p->cycle[0] = (rdp_blender_cycle){ (w1 >> 30) & 3u, (w1 >> 26) & 3u,
+                                       (w1 >> 22) & 3u, (w1 >> 18) & 3u };
+    p->cycle[1] = (rdp_blender_cycle){ (w1 >> 28) & 3u, (w1 >> 24) & 3u,
+                                       (w1 >> 20) & 3u, (w1 >> 16) & 3u };
+    for (uint32_t cycle = 0; cycle < 2u; cycle++) {
+        p->operation[cycle] = compile_cycle(&p->cycle[cycle]);
+        p->input_mask[cycle] = cycle_input_mask(&p->cycle[cycle]);
     }
 }

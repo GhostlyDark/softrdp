@@ -24,6 +24,7 @@ static bool fill_rect_8(sr_memory *memory, const rdp_framebuffer_state *state,
     const uint32_t stored_word = state->fill_color;
     for (uint32_t y = y0; y <= y1; y++) {
         if ((y % stride) != offset) continue;
+        framebuffer_fill8_hidden_span(memory, state, y, (int)x0, (int)x1, true, NULL);
         uint32_t address = state->color_image.address + y * width + x0;
         uint32_t remaining = count;
         while (remaining && (address & 3u)) {
@@ -117,6 +118,15 @@ static bool fill_rect_32(sr_memory *memory, const rdp_framebuffer_state *state,
         } else {
             fill_repeated_words(memory->rdram, address, stored_word, count);
         }
+        if (memory->hidden) {
+            const uint8_t hidden_hi = (stored_word & 0x00010000u) ? 3u : 0u;
+            const uint8_t hidden_lo = (stored_word & 0x00000001u) ? 3u : 0u;
+            uint32_t hidden = mask_addr(memory, address) >> 1;
+            for (uint32_t x = 0; x < count; x++) {
+                memory->hidden[hidden++] = hidden_hi;
+                memory->hidden[hidden++] = hidden_lo;
+            }
+        }
     }
     return true;
 }
@@ -138,6 +148,8 @@ static sr_result fill_rect_samples(sr_memory *memory,
 {
     for (uint32_t y = y0; y <= y1; y++) {
         if ((y % stride) != offset) continue;
+        if (state->color_image.size == RDP_SIZE_8BPP)
+            framebuffer_fill8_hidden_span(memory, state, y, (int)x0, (int)x1, true, NULL);
         for (uint32_t x = x0; x <= x1; x++) {
             const sr_result result = framebuffer_write_fill_pixel(memory, state, x, y);
             if (result != SR_OK) return result;
@@ -166,8 +178,10 @@ sr_result framebuffer_fill_rect(sr_memory *memory, const rdp_framebuffer_state *
     /* The clamp is on the raster grid, which is where the rectangle now is. */
     const uint32_t raster_width =
         (uint32_t)sr_pixel_to_raster((int32_t)state->color_image.width);
+    /* Fill addresses the image linearly and its right edge is inclusive, so a
+     * span ending at the image width writes that column into column 0 of the
+     * next scanline. No clamp to the width; the RDRAM bound still holds. */
     if (x1 < x0 || y1 < y0 || x0 >= raster_width) return SR_OK;
-    if (x1 >= raster_width) x1 = raster_width - 1u;
 
 #if SOFTRDP_SCALE > 1
     return fill_rect_samples(memory, state, x0, y0, x1, y1, worker_offset,

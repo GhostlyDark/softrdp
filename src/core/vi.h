@@ -7,7 +7,17 @@ typedef struct sr_memory sr_memory;
 
 #define VI_MAX_OUTPUT_WIDTH 640u
 #define VI_MAX_OUTPUT_HEIGHT 576u
-#define VI_MAX_SOURCE_WIDTH 1024u
+#define VI_MAX_SOURCE_WIDTH 4096u
+#define VI_MAX_SCANLINE_REGS 32u
+
+/* H_START and X_SCALE as written for the lines from vi_line on. vi_line counts
+ * in V_START units: the first active line is VI_V_OFFSET_*, two per output
+ * line. */
+typedef struct vi_scanline_regs {
+    uint32_t vi_line;
+    uint32_t h_start;
+    uint32_t x_scale;
+} vi_scanline_regs;
 
 typedef struct vi_state {
     uint32_t control;
@@ -19,6 +29,15 @@ typedef struct vi_state {
     uint32_t v_start;
     uint32_t x_scale;
     uint32_t y_scale;
+    bool disable_dither_filter;
+    bool disable_divot_filter;
+    bool disable_gamma_dither;
+    bool disable_aa;
+    /* Mid-frame H_START/X_SCALE writes, in line order; empty for a frame that
+     * keeps one horizontal window. Set by sr_set_vi_scanline_registers and
+     * cleared by the scanout that uses them. */
+    uint32_t scanline_count;
+    vi_scanline_regs scanline[VI_MAX_SCANLINE_REGS];
 } vi_state;
 
 typedef enum vi_output_transform {
@@ -38,15 +57,15 @@ typedef enum vi_scanout_state {
     VI_SCANOUT_HOLD
 } vi_scanout_state;
 
-typedef struct vi_x_sample {
-    uint16_t source_x;
-    uint8_t fraction;
-} vi_x_sample;
-
-typedef struct vi_y_sample {
-    uint16_t source_y;
-    uint8_t fraction;
-} vi_y_sample;
+/* The horizontal walk of one output row: which columns carry the framebuffer
+ * and where they sample it (see the fields of the same names below). */
+typedef struct vi_x_window {
+    uint32_t sample_x_start;
+    uint32_t sample_x_add;
+    uint32_t active_x_begin;
+    uint32_t active_x_end;
+    uint32_t replicate_fetch_mask;
+} vi_x_window;
 
 typedef struct vi_scanout_plan {
     vi_scanout_state state;
@@ -54,8 +73,7 @@ typedef struct vi_scanout_plan {
     uint32_t source_stride;
     uint32_t source_width;
     uint32_t bytes_per_pixel;
-    /* The sampling grid: one entry per hardware output pixel, which is what
-     * x_samples/y_samples are indexed by. */
+    /* Hardware output dimensions before internal-resolution scaling. */
     uint32_t output_width;
     uint32_t output_height;
     /* The pixel buffer handed to the caller, which is what sr_get_vi_frame_info
@@ -65,17 +83,7 @@ typedef struct vi_scanout_plan {
      * display_height describe. */
     uint32_t scanout_width;
     uint32_t scanout_height;
-    /*
-     * The sampling walk, in the source's own units.
-     *
-     * x_samples/y_samples above tabulate it for the hardware output grid. A
-     * scaled build has SOFTRDP_SCALE times as many output pixels AND
-     * SOFTRDP_SCALE times as many source samples, and those two cancel: the
-     * step per output pixel is unchanged and only the start scales. Indexing
-     * the hardware table and picking a sub-sample instead would place samples
-     * at the wrong output positions - pairs bunched together with interpolated
-     * gaps between them, rather than evenly spread.
-     */
+    /* Source sample walk: scaling changes the start, not the step. */
     uint32_t sample_x_start;
     uint32_t sample_x_add;
     uint32_t sample_y_start;
@@ -95,8 +103,13 @@ typedef struct vi_scanout_plan {
     uint32_t dither_frame;
     bool divot_enable;
     bool dither_filter_enable;
-    vi_x_sample x_samples[VI_MAX_OUTPUT_WIDTH];
-    vi_y_sample y_samples[VI_MAX_OUTPUT_HEIGHT];
+    uint32_t replicate_fetch_mask;
+    /* windows[0] repeats the horizontal fields above. With per_row_x, the
+     * frame's mid-frame H_START/X_SCALE windows follow it and row_window picks
+     * one per hardware output row. */
+    bool per_row_x;
+    vi_x_window windows[VI_MAX_SCANLINE_REGS + 1u];
+    uint8_t row_window[VI_MAX_OUTPUT_HEIGHT];
 } vi_scanout_plan;
 
 void vi_init(vi_state *vi);

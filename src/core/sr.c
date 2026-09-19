@@ -1,11 +1,9 @@
 #include "sr.h"
+#include "sr_internal.h"
 #include "sr_async.h"
 
 #include "rdp_commands.h"
-#include "combiner.h"
-#include "fragment.h"
-#include "fragment_profile_internal.h"
-#include "pipeline.h"
+#include "raster.h"
 #include "rdp_memory.h"
 #include "rdp_state.h"
 #include "sr_threads.h"
@@ -15,101 +13,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct prepared_range { uint32_t begin, end; } prepared_range;
-
-typedef struct command_batch {
-    sr_context *ctx;
-    uint32_t *words;
-    uint32_t count, first;
-    uint32_t color_addr, depth_addr, color_bytes, depth_bytes;
-} command_batch;
-
-struct sr_context {
-    void *allocation;
-    sr_host_interface host;
-    sr_memory memory;
-    rdp_state rdp;
-    tmem_state tmem;
-    vi_state vi;
-    vi_scanout_plan vi_plan;
-    bool vi_plan_prepared;
-    sr_debug_stats debug;
-    sr_debug_stats render_debug;
-    sr_async *executor;
-    uint32_t worker_count;
-    command_batch *segments;
-    uint32_t segment_count, segment_capacity, segment_start;
-    uint32_t batch_target_words;
-    uint32_t epoch_batches;
-    uint64_t epoch_words;
-#if SOFTRDP_SCALE > 1
-    prepared_range *prepared;
-    uint32_t prepared_count, prepared_capacity;
-    bool reference_fallback;
-#endif
-
-    /* Producer storage: sealed at complete-command cuts and worker hazards. */
-    uint32_t *cmd_buffer;
-    uint32_t cmd_buffer_words;
-    uint32_t cmd_buffer_capacity;
-
-    /* Framebuffer-into-texture read-after-write hazard tracking */
-    uint32_t fb_addr;
-    uint32_t fb_width;
-    uint32_t fb_bpp;
-    uint32_t fb_depth_addr;
-    uint32_t tex_addr;
-    uint32_t scissor_yhi;
-    /*
-     * How far down the bound colour image primitives have actually reached,
-     * in hardware rows. A colour image states no height, and the scissor is
-     * only an upper bound - taking the scissor instead over-covers, and an
-     * over-covered import range reaches into whatever buffer follows this one.
-     * Reset whenever the target changes.
-     */
-    uint32_t fb_height;
-    bool fb_color_write_pending;
-    bool fb_depth_write_pending;
-    bool fb_depth_access_pending;
-    bool fb_z_update;
-    bool fb_z_compare;
-
-    /* Secondary worker states are seeded on demand on first multi-threaded
-     * dispatch, and thereafter updated in lockstep with the primary state by
-     * having every worker replay every command in the batch. */
-    bool workers_seeded;
-
-    rdp_state rdp_worker[SR_THREADS_MAX];
-    tmem_state tmem_worker[SR_THREADS_MAX];
-
-    /* Stateful command reader */
-    uint32_t cmd_words[SR_MAX_COMMAND_WORDS];
-    uint32_t cmd_word_count;
-    uint32_t cmd_words_loaded;
-    uint32_t cmd_current_address;
-    uint8_t cmd_id;
-    /* Kept at the tail so adding VI temporal state does not perturb the hot
-     * renderer-state layout. Captured into vi_plan at frame preparation. */
-    uint32_t vi_frame_count;
-};
 
 #define SR_STATE_SNAPSHOT_MAGIC 0x31535253u /* "SRS1" */
 typedef struct sr_state_snapshot {
     uint32_t magic;
     uint32_t size;
     rdp_state rdp;
-    tmem_state tmem;
+    /* TMEM's bytes only, laid out exactly as the tmem_state the format was
+     * defined with, so existing dumps keep loading. */
+    _Alignas(64) uint8_t tmem[SR_TMEM_SIZE];
 } sr_state_snapshot;
-
-/* SRS1 dumps made before chroma-key combiner state was retained. The new
- * fields were appended to rdp_state, so the old payload can be migrated
- * without interpreting its internal members. */
-typedef struct sr_state_snapshot_legacy {
-    uint32_t magic;
-    uint32_t size;
-    uint8_t rdp[offsetof(rdp_state, key_center)];
-    tmem_state tmem;
-} sr_state_snapshot_legacy;
 
 #define DP_STATUS_XBUS_DMA 0x001u
 #define DP_INTERRUPT 0x20u
@@ -133,7 +46,7 @@ sr_result sr_save_state(const sr_context *ctx, void *data, size_t size)
     snapshot.magic = SR_STATE_SNAPSHOT_MAGIC;
     snapshot.size = (uint32_t)sizeof(snapshot);
     snapshot.rdp = ctx->rdp;
-    snapshot.tmem = ctx->tmem;
+    memcpy(snapshot.tmem, ctx->tmem.bytes, sizeof(snapshot.tmem));
     memcpy(data, &snapshot, sizeof(snapshot));
     return SR_OK;
 }
@@ -142,31 +55,18 @@ sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
 {
     if (!ctx || !data) return SR_ERROR_INVALID_ARGUMENT;
     sr_flush(ctx);
-    if (size == sizeof(sr_state_snapshot_legacy)) {
-        sr_state_snapshot_legacy legacy;
-        memcpy(&legacy, data, sizeof(legacy));
-        if (legacy.magic != SR_STATE_SNAPSHOT_MAGIC || legacy.size != sizeof(legacy))
-            return SR_ERROR_INVALID_ARGUMENT;
-        memset(&ctx->rdp, 0, sizeof(ctx->rdp));
-        memcpy(&ctx->rdp, legacy.rdp, sizeof(legacy.rdp));
-        ctx->tmem = legacy.tmem;
-        ctx->fb_z_update = ctx->rdp.other_modes.z_update;
-        ctx->fb_z_compare = ctx->rdp.other_modes.z_compare;
-        ctx->workers_seeded = false;
-        pipeline_compile_cache_reset();
-        return SR_OK;
-    }
     if (size != sizeof(sr_state_snapshot)) return SR_ERROR_INVALID_ARGUMENT;
     sr_state_snapshot snapshot;
     memcpy(&snapshot, data, sizeof(snapshot));
     if (snapshot.magic != SR_STATE_SNAPSHOT_MAGIC || snapshot.size != sizeof(snapshot))
         return SR_ERROR_INVALID_ARGUMENT;
     ctx->rdp = snapshot.rdp;
-    ctx->tmem = snapshot.tmem;
+    memcpy(ctx->tmem.bytes, snapshot.tmem, sizeof(snapshot.tmem));
+    tmem_palette_refresh(&ctx->tmem);
     ctx->fb_z_update = ctx->rdp.other_modes.z_update;
     ctx->fb_z_compare = ctx->rdp.other_modes.z_compare;
     ctx->workers_seeded = false;
-    pipeline_compile_cache_reset();
+    primitive_cache_reset();
     return SR_OK;
 }
 
@@ -206,10 +106,11 @@ static bool read_command_word(const sr_context *ctx, bool xbus_dma, uint32_t wor
             return false;
         }
 
-        *word = ((uint32_t)dmem[byte_addr ^ 3u] << 24) |
-                ((uint32_t)dmem[(byte_addr + 1u) ^ 3u] << 16) |
-                ((uint32_t)dmem[(byte_addr + 2u) ^ 3u] << 8) |
-                ((uint32_t)dmem[(byte_addr + 3u) ^ 3u]);
+        const uint32_t swizzle = ctx->host.dmem_big_endian ? 0u : 3u;
+        *word = ((uint32_t)dmem[byte_addr ^ swizzle] << 24) |
+                ((uint32_t)dmem[(byte_addr + 1u) ^ swizzle] << 16) |
+                ((uint32_t)dmem[(byte_addr + 2u) ^ swizzle] << 8) |
+                ((uint32_t)dmem[(byte_addr + 3u) ^ swizzle]);
         return true;
     }
 
@@ -454,7 +355,7 @@ static void execute_batch(void *opaque)
     command_batch *batch = opaque;
     sr_context *ctx = batch->ctx;
     if (previous_context != ctx) {
-        pipeline_compile_cache_reset();
+        primitive_cache_reset();
         previous_context = ctx;
     }
 #if SOFTRDP_SCALE > 1
@@ -599,9 +500,9 @@ static void cmdbuf_flush(sr_context *ctx)
         sr_async_submit(ctx->executor, execute_owned_batch, owned);
     } else {
         sr_async_wait(ctx->executor);
-        if (ctx->executor) pipeline_compile_cache_reset();
+        if (ctx->executor) primitive_cache_reset();
         execute_queued_batch(&batch);
-        if (ctx->executor) pipeline_compile_cache_reset();
+        if (ctx->executor) primitive_cache_reset();
     }
     ctx->cmd_buffer_words = 0;
     ctx->segment_count = ctx->segment_start = 0;
@@ -812,9 +713,7 @@ sr_context *sr_create(const sr_host_interface *host)
     tmem_init(&ctx->tmem);
     vi_init(&ctx->vi);
     ctx->scissor_yhi = 480u << 2;  /* matches rdp_state_init's scissor default */
-    pipeline_compile_cache_reset();
-    if (g_live_contexts == 0u)
-        fragment_profile_reset();
+    primitive_cache_reset();
     g_live_contexts++;
     if (ctx->worker_count > 1u) ctx->executor = sr_async_create();
     return ctx;
@@ -964,6 +863,13 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
 
         const rdp_command_id id = (rdp_command_id)ctx->cmd_id;
 
+        if (ctx->host.trace_rdp_command) {
+            ctx->host.trace_rdp_command(ctx->host.userdata,
+                                        ctx->cmd_current_address,
+                                        (uint32_t)id, ctx->cmd_words,
+                                        ctx->cmd_word_count);
+        }
+
         /* Decode a copy purely to inspect it: hazard tracking must see the
          * command before it is buffered, since the workers only execute it at
          * flush time. */
@@ -1108,8 +1014,24 @@ sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out)
                                                   &ctx->memory,
                                                   out, ctx->worker_count > 1u);
     ctx->vi_frame_count++;
-
+    /* Per-scanline registers describe one frame. */
+    ctx->vi.scanline_count = 0u;
     return result;
+}
+
+sr_result sr_set_vi_scanline_registers(sr_context *ctx,
+                                       const sr_vi_scanline_regs *regs,
+                                       uint32_t count)
+{
+    if (!ctx || (count && !regs)) return SR_ERROR_INVALID_ARGUMENT;
+    if (count > VI_MAX_SCANLINE_REGS) count = VI_MAX_SCANLINE_REGS;
+    for (uint32_t i = 0; i < count; i++)
+        ctx->vi.scanline[i] = (vi_scanline_regs){
+            regs[i].vi_line, regs[i].h_start, regs[i].x_scale
+        };
+    ctx->vi.scanline_count = count;
+    ctx->vi_plan_prepared = false;
+    return SR_OK;
 }
 
 sr_result sr_get_vi_frame_info(sr_context *ctx, sr_vi_frame_info *info)
@@ -1125,6 +1047,8 @@ sr_result sr_get_vi_frame_info(sr_context *ctx, sr_vi_frame_info *info)
     info->display_width = ctx->vi_plan.display_width;
     info->display_height = ctx->vi_plan.display_height;
     info->display = ctx->vi_plan.state == VI_SCANOUT_READY;
+    info->interlaced = ctx->vi_plan.serrate;
+    info->field = (ctx->vi.current & 1u) != 0;
     info->hold = ctx->vi_plan.state == VI_SCANOUT_HOLD ||
                  ctx->vi_plan.state == VI_SCANOUT_INVALID_MEMORY;
     return SR_OK;
@@ -1147,7 +1071,6 @@ sr_debug_stats sr_get_debug_stats(const sr_context *ctx)
         stats.scanout_width = ctx->debug.scanout_width;
         stats.scanout_height = ctx->debug.scanout_height;
         if (ctx->debug.last_result != SR_OK) stats.last_result = ctx->debug.last_result;
-        stats.fragment_profile = fragment_profile_snapshot();
     }
 
     return stats;

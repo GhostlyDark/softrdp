@@ -46,13 +46,23 @@ typedef struct sr_host_interface {
     uint32_t scale;
 
     uint32_t workers;
+    bool disable_vi_dither_filter;
+    bool disable_vi_divot_filter;
+    bool disable_vi_gamma_dither;
+    bool disable_vi_aa;
     uint8_t *rdram;
     uint32_t rdram_size;
+    uint8_t *hidden_rdram;
+    uint32_t hidden_rdram_size;
     uint8_t *dmem;
+    bool dmem_big_endian;
     uint32_t *dp_regs[SR_DP_REGISTER_COUNT];
     uint32_t *vi_regs[SR_VI_REGISTER_COUNT];
     uint32_t *mi_intr_reg;
     void (*raise_mi_interrupt)(void *userdata);
+    void (*trace_rdp_command)(void *userdata, uint32_t address,
+                              uint32_t id, const uint32_t *words,
+                              uint32_t word_count);
     void *userdata;
 } sr_host_interface;
 

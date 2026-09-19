@@ -10,6 +10,8 @@
 #define SR_TMEM_SIZE 0x1000u
 #define SR_MAX_COMMAND_WORDS 44u
 
+#define SR_ALWAYS_INLINE __attribute__((always_inline)) inline
+
 typedef enum sr_result {
     SR_OK = 0,
     SR_ERROR_INVALID_ARGUMENT,

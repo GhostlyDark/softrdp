@@ -41,7 +41,9 @@
     sr_result sr_save_state##suffix(const sr_context *ctx, void *data,         \
                                     size_t size);                              \
     sr_result sr_load_state##suffix(sr_context *ctx, const void *data,         \
-                                    size_t size);
+                                    size_t size);                              \
+    sr_result sr_set_vi_scanline_registers##suffix(sr_context *ctx,            \
+        const sr_vi_scanline_regs *regs, uint32_t count);
 
 SR_DECLARE_CORE(_s1)
 SR_DECLARE_CORE(_s2)
@@ -59,6 +61,8 @@ typedef struct sr_core_api {
     size_t (*state_snapshot_size)(void);
     sr_result (*save_state)(const sr_context *, void *, size_t);
     sr_result (*load_state)(sr_context *, const void *, size_t);
+    sr_result (*set_vi_scanline_registers)(sr_context *,
+                                           const sr_vi_scanline_regs *, uint32_t);
 } sr_core_api;
 
 #define SR_CORE_TABLE(suffix) {                                                \
@@ -67,7 +71,7 @@ typedef struct sr_core_api {
     sr_debug_read_sample##suffix, sr_get_vi_frame_info##suffix,                \
     sr_update_screen##suffix, sr_get_debug_stats##suffix,                      \
     sr_state_snapshot_size##suffix, sr_save_state##suffix,                     \
-    sr_load_state##suffix }
+    sr_load_state##suffix, sr_set_vi_scanline_registers##suffix }
 
 static const sr_core_api sr_core_1x = SR_CORE_TABLE(_s1);
 static const sr_core_api sr_core_2x = SR_CORE_TABLE(_s2);
@@ -156,6 +160,15 @@ sr_result sr_update_screen(sr_context *ctx, sr_framebuffer *out)
     sr_context_wrapper *wrapper = (sr_context_wrapper *)ctx;
     if (!wrapper) return SR_ERROR_INVALID_ARGUMENT;
     return wrapper->api->update_screen(wrapper->inner, out);
+}
+
+sr_result sr_set_vi_scanline_registers(sr_context *ctx,
+                                       const sr_vi_scanline_regs *regs,
+                                       uint32_t count)
+{
+    sr_context_wrapper *wrapper = (sr_context_wrapper *)ctx;
+    if (!wrapper) return SR_ERROR_INVALID_ARGUMENT;
+    return wrapper->api->set_vi_scanline_registers(wrapper->inner, regs, count);
 }
 
 sr_debug_stats sr_get_debug_stats(const sr_context *ctx)

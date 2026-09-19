@@ -1,10 +1,3 @@
-/*
- * TMEM load paths adapted from CEN64 RDP.
- * Copyright (c) 2011-2023 Ryan Holtz
- * Copyright (c) 2026 Rupert Carmichael
- * Used under the BSD-3-Clause license.
- */
-
 #include "tmem.h"
 
 #include "rdp_commands.h"
@@ -19,286 +12,240 @@ void tmem_init(tmem_state *tmem)
     static bool decode_table_ready;
     if (!decode_table_ready) {
         for (uint32_t texel = 0; texel <= UINT16_MAX; texel++)
-            tmem_rgba16_decode_table[texel] = pipeline_rgba5551_to_color((uint16_t)texel);
+            tmem_rgba16_decode_table[texel] = rdp_color_from_rgba5551((uint16_t)texel);
         decode_table_ready = true;
     }
     memset(tmem, 0, sizeof(*tmem));
+    tmem_palette_refresh(tmem);
 }
 
-/* LoadTile transfers complete 64-bit TMEM words. The source image size, not
- * the tile's later sampling size, determines how many texels fill a word. */
-static uint32_t load_tile_padded_width(const rdp_command *cmd,
-                                       uint32_t image_size)
+/* Palette entry i's four TMEM bank copies are the halfwords of upper-TMEM word
+ * i. Only words that differ from palette_known are decoded again, which keeps
+ * the refresh after every TMEM load cheap. */
+void tmem_palette_refresh(tmem_state *tmem)
 {
-    const uint32_t sl = cmd->decoded.load.sl >> 2;
-    const uint32_t sh = cmd->decoded.load.sh >> 2;
-    const uint32_t width = sh - sl + 1u;
-
-    switch (image_size) {
-    case RDP_SIZE_8BPP:  return (width + 7u) & ~7u;
-    case RDP_SIZE_16BPP: return (width + 3u) & ~3u;
-    case RDP_SIZE_32BPP: return (width + 1u) & ~1u;
-    default:             return width;
+    uint16_t mixed = 0u;
+    for (uint32_t index = 0; index < 256u; index++) {
+        const uint64_t copies = tmem->qwords[0x100u + index];
+        if (((copies ^ (copies >> 16)) & 0x0000ffffffffffffull) != 0u)
+            mixed |= (uint16_t)(1u << (index >> 4));
+        if (copies == tmem->palette_known[index]) continue;
+        tmem->palette_known[index] = copies;
+        const uint16_t *lanes = &tmem->words[0x400u + (index << 2)];
+        for (uint32_t lane = 0; lane < 4u; lane++)
+            tmem->palette_lanes[(index << 2) | lane] = tmem_rgba16_decode_table[lanes[lane]];
+        const uint8_t intensity = (uint8_t)(lanes[0] >> 8);
+        tmem->palette[0][index] = tmem->palette_lanes[index << 2];
+        tmem->palette[1][index] = (rdp_color){ intensity, intensity, intensity,
+                                               (uint8_t)lanes[0] };
     }
+    tmem->palette_mixed = mixed;
 }
 
-static sr_result load_8bpp_tile(tmem_state *tmem, sr_memory *memory,
-                                const rdp_state *state, const rdp_tile *tile,
-                                const rdp_command *cmd)
+/* One RDRAM byte in big-endian order; the load unit's reads wrap like RDRAM. */
+static inline uint8_t load_read_u8(const sr_memory *memory, uint32_t addr)
 {
-    const uint32_t sl = cmd->decoded.load.sl >> 2;
-    const uint32_t tl = cmd->decoded.load.tl >> 2;
-    const uint32_t sh = cmd->decoded.load.sh >> 2;
-    const uint32_t th = cmd->decoded.load.th >> 2;
-    if (sh < sl || th < tl) return SR_ERROR_INVALID_ARGUMENT;
-
-    const uint32_t width = load_tile_padded_width(
-        cmd, state->texture_image.size);
-    const uint32_t height = th - tl + 1u;
-    const uint32_t stride = tile->line;
-    for (uint32_t y = 0; y < height; y++) {
-        for (uint32_t x = 0; x < width; x++) {
-            uint8_t texel;
-            const uint32_t src_pixel = (tl + y) * state->texture_image.width + sl + x;
-            const uint32_t destination =
-                (tile->tmem + y * stride + x) ^ ((y & 1u) ? 7u : 3u);
-            if (!sr_memory_read_u8(memory, state->texture_image.address + src_pixel, &texel)) {
-                return SR_ERROR_INVALID_ARGUMENT;
-            }
-            tmem->bytes[destination & 0xfffu] = texel;
-        }
-    }
-
-    return SR_OK;
+    return memory->rdram[mask_addr(memory, addr) ^ 3u];
 }
 
-static bool tmem_write16(tmem_state *tmem, uint32_t addr, uint16_t value)
+/* The load unit reads eight bytes from any byte address. */
+static inline uint64_t load_read_u64(const sr_memory *memory, uint32_t addr)
 {
-    if (!tmem || addr + 1u >= SR_TMEM_SIZE) {
-        return false;
+    const uint32_t masked = mask_addr(memory, addr);
+    if (!(masked & 3u) && masked + 8u <= memory->rdram_size) {
+        const uint32_t *words =
+            (const uint32_t *)(const void *)&memory->rdram[masked];
+        return ((uint64_t)words[0] << 32) | words[1];
     }
-
-    tmem_write_native16(tmem, addr, value);
-    return true;
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < 8u; i++)
+        value = (value << 8) | load_read_u8(memory, addr + i);
+    return value;
 }
 
-static sr_result load_16bpp_tile(tmem_state *tmem, sr_memory *memory, const rdp_state *state, const rdp_tile *tile, const rdp_command *cmd)
+/*
+ * Every load runs through the load pipeline one 64-bit step at a time. A
+ * line's steps start at its first texel's byte, and each lands where the
+ * TILE's texel size, not the image's, puts the step's S and T - so a narrower
+ * tile makes later steps overwrite earlier ones. S and T are the pipeline's
+ * 16-bit 10.5 coordinates relative to the load origin. LoadTLUT and LoadBlock
+ * read them in quarter units; LoadTLUT replicates each 16-bit entry, and
+ * LoadBlock walks a single line whose T advances by DxT on every step.
+ */
+static sr_result load_lines(tmem_state *tmem, const sr_memory *memory,
+                            const rdp_state *state, const rdp_tile *tile,
+                            const rdp_command *cmd, bool *wrote_upper)
 {
-    const uint32_t sl = cmd->decoded.load.sl >> 2;
-    const uint32_t tl = cmd->decoded.load.tl >> 2;
-    const uint32_t sh = cmd->decoded.load.sh >> 2;
-    const uint32_t th = cmd->decoded.load.th >> 2;
-
-    if (sh < sl || th < tl) {
-        return SR_ERROR_INVALID_ARGUMENT;
-    }
-
-    const uint32_t width = load_tile_padded_width(
-        cmd, state->texture_image.size);
-    const uint32_t height = th - tl + 1u;
-    const uint32_t stride = tile->line;
-
-    for (uint32_t y = 0; y < height; y++) {
-        for (uint32_t x = 0; x < width; x++) {
-            uint16_t texel;
-            tmem_texel_address dst;
-            const uint32_t src_pixel = (tl + y) * state->texture_image.width + (sl + x);
-            const uint32_t src_addr = state->texture_image.address + src_pixel * 2u;
-
-            if (!sr_memory_read_be16(memory, src_addr, &texel)) {
-                return SR_ERROR_INVALID_ARGUMENT;
-            }
-
-            if (!tmem_resolve_rgba16_address_raw(tile, stride, x, y, &dst) ||
-                !tmem_write16(tmem, dst.byte, texel)) {
-                return SR_ERROR_INVALID_ARGUMENT;
-            }
-        }
-    }
-
-    return SR_OK;
-}
-
-static sr_result load_yuv16_tile(tmem_state *tmem, sr_memory *memory,
-                                 const rdp_state *state, const rdp_tile *tile,
-                                 const rdp_command *cmd)
-{
-    const uint32_t sl = cmd->decoded.load.sl >> 2;
-    const uint32_t tl = cmd->decoded.load.tl >> 2;
-    const uint32_t sh = cmd->decoded.load.sh >> 2;
-    const uint32_t th = cmd->decoded.load.th >> 2;
-    if (sh < sl || th < tl) return SR_ERROR_INVALID_ARGUMENT;
-    const uint32_t width = load_tile_padded_width(
-        cmd, state->texture_image.size);
-    const uint32_t height = th - tl + 1u;
-    const uint32_t stride = tile->line;
-
-    for (uint32_t y = 0; y < height; y++) {
-        const uint32_t row_xor = (y & 1u) ? 7u : 3u;
-        for (uint32_t x = 0; x < width; x++) {
-            uint16_t texel;
-            const uint32_t src_pixel = (tl + y) * state->texture_image.width + sl + x;
-            if (!sr_memory_read_be16(memory,
-                                     state->texture_image.address + src_pixel * 2u,
-                                     &texel))
-                return SR_ERROR_INVALID_ARGUMENT;
-            const uint32_t address = ((tile->tmem + y * stride + x) ^ row_xor) & 0x7ffu;
-            tmem->bytes[address] = (uint8_t)(texel >> 8);
-            tmem->bytes[address | 0x800u] = (uint8_t)texel;
-        }
-    }
-    return SR_OK;
-}
-
-/* CEN64's load-block transfer expressed in SoftRDP's decoded byte units.
- * Work is intentionally in four-halfword (64-bit) groups: DXT changes the
- * word-lane XOR and may jump whole tile lines between those groups. */
-static sr_result load_block(tmem_state *tmem, sr_memory *memory,
-                            const rdp_state *state, rdp_tile *tile,
-                            const rdp_command *cmd)
-{
-    const int32_t texels = (int32_t)cmd->decoded.load.sh -
-                           (int32_t)cmd->decoded.load.sl + 1;
-    if (texels <= 0 || texels > 2048) return SR_OK;
-    if (state->texture_image.size == RDP_SIZE_4BPP) return SR_ERROR_UNSUPPORTED;
-
-    uint32_t transfer_bytes = ((uint32_t)texels << state->texture_image.size) >> 1;
-    const uint32_t groups = (transfer_bytes + 7u) >> 3;
-    const uint32_t row_bytes =
-        (state->texture_image.width << state->texture_image.size) >> 1;
-    const uint32_t source_base = state->texture_image.address +
-        (uint32_t)cmd->decoded.load.tl * row_bytes +
-        ((cmd->decoded.load.sl << state->texture_image.size) >> 1);
-    const uint32_t base_word = tile->tmem >> 1;
-    const uint32_t line_groups = tile->line >> 3;
-    const uint32_t dxt = cmd->decoded.load.dxt;
-    uint32_t accumulator = 0;
-    uint32_t previous_xor = dxt ? 0u : 1u;
-
-    for (uint32_t group = 0; group < groups; group++) {
-        const uint32_t word_xor = ((accumulator >> 11) & 1u) ? 3u : 1u;
-        if (word_xor != previous_xor)
-            group += line_groups;
-        if (group >= groups) break;
-
-        uint16_t source[4];
-        for (uint32_t lane = 0; lane < 4u; lane++) {
-            if (!sr_memory_read_be16(memory, source_base + (group * 4u + lane) * 2u,
-                                     &source[lane]))
-                return SR_ERROR_INVALID_ARGUMENT;
-        }
-
-        if (tile->format == RDP_FORMAT_YUV) {
-            for (uint32_t pair = 0; pair < 2u; pair++) {
-                const uint32_t address =
-                    ((base_word + group * 2u + pair) ^ word_xor) & 0x3ffu;
-                const uint16_t first = source[pair * 2u];
-                const uint16_t second = source[pair * 2u + 1u];
-                tmem->words[address] = (uint16_t)((first & 0xff00u) |
-                                                  (second >> 8));
-                tmem->words[address | 0x400u] =
-                    (uint16_t)((first << 8) | (second & 0xffu));
-            }
-        } else if (tile->size == RDP_SIZE_32BPP) {
-            for (uint32_t pair = 0; pair < 2u; pair++) {
-                const uint32_t address =
-                    ((base_word + group * 2u + pair) ^ word_xor) & 0x3ffu;
-                tmem->words[address] = source[pair * 2u];
-                tmem->words[address | 0x400u] = source[pair * 2u + 1u];
-            }
-        } else {
-            for (uint32_t lane = 0; lane < 4u; lane++)
-                tmem->words[((base_word + group * 4u + lane) ^ word_xor) & 0x7ffu] =
-                    source[lane];
-        }
-
-        previous_xor = word_xor;
-        accumulator += dxt;
-    }
-    tile->th = (uint16_t)(tile->tl + (accumulator >> 11));
-    return SR_OK;
-}
-
-static sr_result load_tlut(tmem_state *tmem, sr_memory *memory,
-                           const rdp_state *state, const rdp_tile *tile,
-                           const rdp_command *cmd)
-{
-    const int32_t sl = (int32_t)cmd->decoded.load.sl >> 2;
-    const int32_t sh = (int32_t)cmd->decoded.load.sh >> 2;
-    if (sh < sl) return SR_OK;
-
-    const uint32_t count = (uint32_t)(sh - sl + 1);
+    const bool tlut = cmd->id == RDP_CMD_LOAD_TLUT;
+    const bool block = cmd->id == RDP_CMD_LOAD_BLOCK;
     const uint32_t size = state->texture_image.size;
-    const uint32_t row_bytes = (state->texture_image.width << size) >> 1;
-    const uint32_t source_base = state->texture_image.address +
-        (cmd->decoded.load.tl >> 2) * row_bytes +
-        ((cmd->decoded.load.sl << size) >> 3);
-    uint32_t destination_word = tile->tmem >> 1;
-    for (uint32_t i = 0; i < count; i++) {
-        uint16_t entry;
-        if (!sr_memory_read_be16(memory, source_base + i * 2u, &entry))
-            return SR_ERROR_INVALID_ARGUMENT;
-        if (destination_word + 3u >= SR_TMEM_SIZE / 2u) break;
-        tmem->words[destination_word + 0u] = entry;
-        tmem->words[destination_word + 1u] = entry;
-        tmem->words[destination_word + 2u] = entry;
-        tmem->words[destination_word + 3u] = entry;
-        destination_word += 4u;
+    /* LoadBlock's S and T are whole texels, the other loads' are 10.2. */
+    const uint32_t coord_frac = block ? 0u : 2u;
+    const uint32_t first_line = block ? cmd->decoded.load.tl & 0x3ffu
+                                      : cmd->decoded.load.tl >> 2u;
+    const uint32_t last_line = block ? first_line : cmd->decoded.load.th >> 2u;
+    /* A 4bpp source and a multi-line TLUT crash the RDP; nothing is loaded. */
+    if (size == RDP_SIZE_4BPP || (tlut && last_line > first_line)) return SR_OK;
+    if (!memory->rdram) return SR_ERROR_INVALID_ARGUMENT;
+
+    const bool entry_steps = tlut && size == RDP_SIZE_16BPP;
+    const uint32_t step_bytes = entry_steps ? 2u : 8u;
+    const uint32_t step_texels = entry_steps ? 1u : 16u >> size;
+    const int32_t step_s = (block ? 0x80 : 0x200) >> size;
+    /* DxT is 1.11 lines per step; T holds it in 1/256ths of a 10.5 unit. */
+    const int32_t step_t = block ? (int32_t)cmd->decoded.load.dxt : 0;
+    const uint32_t coord_shift = (tlut || block) ? 3u : 5u;
+    const uint32_t first_texel = cmd->decoded.load.sl >> coord_frac;
+    const uint32_t texels =
+        ((cmd->decoded.load.sh >> coord_frac) - first_texel + 1u) & 0xfffu;
+    const uint32_t steps = (texels + step_texels - 1u) / step_texels;
+
+    const bool split_yuv = tile->format == RDP_FORMAT_YUV;
+    const bool split_rgba32 = !split_yuv && tile->format == RDP_FORMAT_RGBA &&
+                              tile->size == RDP_SIZE_32BPP;
+    const uint32_t halfword_shift =
+        (tile->size == RDP_SIZE_8BPP || split_yuv) ? 1u :
+        tile->size == RDP_SIZE_4BPP ? 2u : 0u;
+    const uint32_t line_words = tile->line >> 3u;
+    const uint32_t base_words = tile->tmem >> 3u;
+    const int32_t s_origin = (int32_t)cmd->decoded.load.sl << 3;
+    const int32_t t_origin = (int32_t)cmd->decoded.load.tl << 3;
+    bool upper_written = split_yuv || split_rgba32;
+    if (!steps) return SR_OK;
+
+    /*
+     * The common load: every step fills one whole TMEM word, four halfwords
+     * on from the last, and neither S nor T wraps its 16 bits anywhere in the
+     * load. Then a step's word is the line's row plus the step, and T is the
+     * line plus the whole lines DxT has accumulated - the general loop below
+     * reduced to counters.
+     */
+    const bool whole_words = !split_yuv && !split_rgba32 &&
+        (!tlut || (entry_steps && !(state->texture_image.address & 1u))) &&
+        ((step_s >> coord_shift) >> halfword_shift) == 4 &&
+        s_origin + (int32_t)(steps - 1u) * step_s <= 0x7fff &&
+        t_origin + (int32_t)(last_line - first_line) * 32 +
+            (((int32_t)(steps - 1u) * step_t) >> 8) <= 0x7fff;
+    if (whole_words) {
+        for (uint32_t line = first_line; line <= last_line; line++) {
+            uint32_t source = state->texture_image.address +
+                (((line * state->texture_image.width + first_texel) << size) >> 1);
+            uint32_t accumulated = 0;
+            for (uint32_t step = 0; step < steps; step++, source += step_bytes) {
+                const uint32_t t = (line - first_line) + (accumulated >> 11);
+                const uint32_t word =
+                    (((line_words * t) & 0x1ffu) + base_words + step) & 0x1ffu;
+                const uint64_t data = tlut
+                    ? (((uint64_t)load_read_u8(memory, source) << 8) |
+                       load_read_u8(memory, source + 1u)) * 0x0001000100010001ull
+                    : load_read_u64(memory, source);
+                tmem->qwords[word] = (t & 1u) ? data : (data << 32 | data >> 32);
+                upper_written |= word >= 0x100u;
+                accumulated += (uint32_t)step_t;
+            }
+        }
+        *wrote_upper |= upper_written;
+        return SR_OK;
     }
-    return SR_OK;
-}
 
-static sr_result load_rgba32_tile(tmem_state *tmem, sr_memory *memory, const rdp_state *state, const rdp_tile *tile, const rdp_command *cmd)
-{
-    const uint32_t sl = cmd->decoded.load.sl >> 2;
-    const uint32_t tl = cmd->decoded.load.tl >> 2;
-    const uint32_t sh = cmd->decoded.load.sh >> 2;
-    const uint32_t th = cmd->decoded.load.th >> 2;
+    for (uint32_t line = first_line; line <= last_line; line++) {
+        const int32_t t_line = t_origin + (int32_t)(line - first_line) * 32;
+        uint32_t source = state->texture_image.address +
+            (((line * state->texture_image.width + first_texel) << size) >> 1);
 
-    if (sh < sl || th < tl) {
-        return SR_ERROR_INVALID_ARGUMENT;
-    }
+        for (uint32_t step = 0; step < steps; step++, source += step_bytes) {
+            const int32_t s = ((int32_t)(int16_t)(s_origin +
+                (int32_t)step * step_s) - s_origin) >> coord_shift;
+            const int32_t t = ((int32_t)(int16_t)(t_line +
+                (((int32_t)step * step_t) >> 8)) - t_origin) >> coord_shift;
+            const bool odd = (t & 1) != 0;
+            const uint32_t row = ((line_words * (uint32_t)t) & 0x1ffu) + base_words;
+            /* A YUV split lands two low-bank halfwords per 8-byte step, so its
+             * position follows the source bytes: the image's texel size, not
+             * the 16bpp rate. A 32bpp image (the illegal YUV size 3) moves S
+             * by only two texels a step. */
+            const uint32_t halfwords = split_yuv
+                ? (uint32_t)((int32_t)((uint32_t)s << size) >> 3) & 0x7ffu
+                : (uint32_t)(s >> halfword_shift) & 0x7ffu;
+            const uint32_t first = ((row << 2) + halfwords) & 0x7fdu;
 
-    const uint32_t width = load_tile_padded_width(
-        cmd, state->texture_image.size);
-    const uint32_t height = th - tl + 1u;
-    const uint32_t stride = tile->line;
-
-    for (uint32_t y = 0; y < height; y++) {
-        for (uint32_t x = 0; x < width; x++) {
-            uint32_t texel;
-            tmem_texel_address dst;
-            const uint32_t src_pixel = (tl + y) * state->texture_image.width + (sl + x);
-            const uint32_t src_addr = state->texture_image.address + src_pixel * 4u;
-
-            if (!sr_memory_read_be32(memory, src_addr, &texel)) {
-                return SR_ERROR_INVALID_ARGUMENT;
+            uint64_t data;
+            if (tlut && !(source & 1u)) {
+                const uint64_t entry =
+                    ((uint64_t)load_read_u8(memory, source) << 8) |
+                    load_read_u8(memory, source + 1u);
+                data = entry * 0x0001000100010001ull;
+            } else {
+                data = load_read_u64(memory, source);
             }
 
-            if (!tmem_resolve_rgba32_address_raw(tile, stride, x, y, &dst) ||
-                !tmem_write16(tmem, dst.byte, (uint16_t)(texel >> 16)) ||
-                !tmem_write16(tmem, dst.byte2, (uint16_t)texel)) {
-                return SR_ERROR_INVALID_ARGUMENT;
+            if (!(first & 1u) && !split_yuv && !split_rgba32) {
+                /* A step that starts on a bank-0 halfword fills one whole TMEM
+                 * word. Its halfwords sit in the word swapped pairwise, which
+                 * on even lines also exchanges the 32-bit halves. */
+                tmem->qwords[first >> 2] = odd ? data : (data << 32 | data >> 32);
+                upper_written |= (first & 0x400u) != 0u;
+                continue;
+            }
+
+            /* Bank b takes whichever of the four consecutive halfwords sits in
+             * it; odd lines exchange the two 32-bit halves of every word. */
+            uint32_t bank[4];
+            for (uint32_t i = 0; i < 4u; i++) {
+                const uint32_t address = ((first + i) & 0x7ffu) ^ (odd ? 2u : 0u);
+                bank[address & 3u] = address & 0x3ffu;
+            }
+
+            if (split_yuv || split_rgba32) {
+                /* The low TMEM half takes the first of each byte pair (YUV) or
+                 * of each halfword pair (RGBA32), the high half the second. */
+                uint32_t low, high;
+                if (split_yuv) {
+                    low = (uint32_t)(((data >> 56) & 0xffu) << 24 |
+                                     ((data >> 40) & 0xffu) << 16 |
+                                     ((data >> 24) & 0xffu) << 8 |
+                                     ((data >> 8) & 0xffu));
+                    high = (uint32_t)(((data >> 48) & 0xffu) << 24 |
+                                      ((data >> 32) & 0xffu) << 16 |
+                                      ((data >> 16) & 0xffu) << 8 |
+                                      (data & 0xffu));
+                } else {
+                    low = (uint32_t)((data >> 48) << 16 | ((data >> 16) & 0xffffu));
+                    high = (uint32_t)(((data >> 32) & 0xffffu) << 16 |
+                                      (data & 0xffffu));
+                }
+                const uint32_t pair = (((halfwords & 2u) != 0u) != odd) ? 2u : 0u;
+                tmem->words[bank[pair] ^ 1u] = (uint16_t)(low >> 16);
+                tmem->words[bank[pair + 1u] ^ 1u] = (uint16_t)low;
+                tmem->words[(bank[pair] | 0x400u) ^ 1u] = (uint16_t)(high >> 16);
+                tmem->words[(bank[pair + 1u] | 0x400u) ^ 1u] = (uint16_t)high;
+            } else {
+                const uint32_t half = first & 0x400u;
+                const uint32_t swap = odd ? 2u : 0u;
+                for (uint32_t b = 0; b < 4u; b++)
+                    tmem->words[(bank[b] | half) ^ 1u] =
+                        (uint16_t)(data >> (48u - 16u * (b ^ swap)));
+                upper_written |= half != 0u;
             }
         }
     }
-
+    *wrote_upper |= upper_written;
     return SR_OK;
 }
 
 static sr_result tmem_load_tile_internal(tmem_state *tmem,
                                          sr_memory *memory,
                                          rdp_state *state,
-                                         const rdp_command *cmd)
+                                         const rdp_command *cmd,
+                                         bool *wrote_upper)
 {
     if (!tmem || !memory || !state || !cmd) {
         return SR_ERROR_INVALID_ARGUMENT;
     }
 
-    const uint32_t tile_index = cmd->decoded.load.tile_index;
-    rdp_tile *tile = &state->tiles[tile_index];
+    const rdp_tile *tile = &state->tiles[cmd->decoded.load.tile_index];
 
-    /* The RDP load edgewalker accepts inverted bounds. They produce no valid
+    /* The RDP's load unit accepts inverted bounds. They produce no valid
      * spans, so the command is an empty load rather than an execution error.
      * Games use this naturally after clipping; rejecting it can skip a later
      * SyncFull and leave the emulated CPU waiting forever. */
@@ -308,31 +255,14 @@ static sr_result tmem_load_tile_internal(tmem_state *tmem,
           cmd->decoded.load.th < cmd->decoded.load.tl))) {
         return SR_OK;
     }
-
-    if (cmd->id == RDP_CMD_LOAD_TLUT) {
-        return load_tlut(tmem, memory, state, tile, cmd);
-    }
-
+    /* Likewise an inverted or oversized LoadBlock loads nothing. */
     if (cmd->id == RDP_CMD_LOAD_BLOCK) {
-        /* LoadBlock transfers texel data into TMEM using the load tile's width.
-        * A later render tile may interpret those same TMEM bytes using a
-        * different format or texel size. */
-        return load_block(tmem, memory, state, tile, cmd);
+        const int32_t texels = (int32_t)cmd->decoded.load.sh -
+                               (int32_t)cmd->decoded.load.sl + 1;
+        if (texels <= 0 || texels > 2048) return SR_OK;
     }
 
-    switch (state->texture_image.size) {
-    case RDP_SIZE_8BPP:
-        return load_8bpp_tile(tmem, memory, state, tile, cmd);
-    case RDP_SIZE_16BPP:
-        return tile->format == RDP_FORMAT_YUV
-            ? load_yuv16_tile(tmem, memory, state, tile, cmd)
-            : load_16bpp_tile(tmem, memory, state, tile, cmd);
-    case RDP_SIZE_32BPP:
-        return load_rgba32_tile(tmem, memory, state, tile, cmd);
-    case RDP_SIZE_4BPP:
-    default:
-        return SR_ERROR_UNSUPPORTED;
-    }
+    return load_lines(tmem, memory, state, tile, cmd, wrote_upper);
 }
 
 sr_result tmem_load_tile(tmem_state *tmem,
@@ -340,5 +270,11 @@ sr_result tmem_load_tile(tmem_state *tmem,
                          rdp_state *state,
                          const rdp_command *cmd)
 {
-    return tmem_load_tile_internal(tmem, memory, state, cmd);
+    bool upper = false;
+    const sr_result result =
+        tmem_load_tile_internal(tmem, memory, state, cmd, &upper);
+    /* A load can fail after writing part of its range, so this runs either
+     * way; it only decodes the entries that changed. */
+    if (upper) tmem_palette_refresh(tmem);
+    return result;
 }
