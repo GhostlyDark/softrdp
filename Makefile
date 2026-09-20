@@ -1,6 +1,6 @@
 # Host detection. Windows_NT is set by cmd.exe for every Windows version, not
-# just NT; anything else is assumed POSIX. This decides the recipe shell syntax,
-# the default compiler, which platform sources compile, and the artefact suffix.
+# just NT; anything else is assumed POSIX. This decides the recipe shell syntax
+# and the default compiler. What gets built is decided by CC's target below.
 ifeq ($(OS),Windows_NT)
 WINDOWS := 1
 else
@@ -24,19 +24,31 @@ ifeq ($(WINDOWS),1)
 ifeq ($(origin RM),default)
 RM := del /Q
 endif
-DLL := .dll
 # $(call native,path) - backslashes for cmd.exe, which rejects forward slashes
 # in the argument position of its builtins.
 native = $(subst /,\,$1)
 MKDIR = if not exist $(call native,$1) mkdir $(call native,$1)
 else
-DLL := .so
 native = $1
 MKDIR = mkdir -p $1
 endif
 
 # 32-bit MinGW cross toolchain (Project64 target)
 PJ64_CC  ?= i686-w64-mingw32-gcc
+
+# Target detection. CC may be a MinGW cross compiler on a POSIX host (the
+# release workflow builds both DLLs from Linux), so which platform sources
+# compile and the artefact suffix follow CC's target, not the host. Clang may
+# canonicalize x86_64-w64-mingw32 to x86_64-w64-windows-gnu; accept both.
+CC_MACHINE := $(shell $(CC) -dumpmachine)
+PJ64_CC_MACHINE := $(shell $(PJ64_CC) -dumpmachine)
+ifneq (,$(or $(findstring mingw,$(CC_MACHINE)),$(findstring windows,$(CC_MACHINE))))
+TARGET_WINDOWS := 1
+DLL := .dll
+else
+TARGET_WINDOWS := 0
+DLL := .so
+endif
 
 # build   = 64-bit objects + mupen64plus DLL
 # build32 = 32-bit objects + Project64 DLL
@@ -53,6 +65,9 @@ OBJ_DIR := $(BUILD_DIR)
 else
 UNAME_S := $(shell uname -s)
 OBJ_DIR := $(BUILD_DIR)/$(shell echo $(UNAME_S) | tr '[:upper:]' '[:lower:]')
+ifeq ($(TARGET_WINDOWS),1)
+OBJ_DIR := $(OBJ_DIR)-$(CC_MACHINE)
+endif
 endif
 
 # ---- Flags -----------------------------------------------------------------
@@ -81,8 +96,6 @@ CFLAGS += -std=c17 -Wall -Wextra -Wpedantic -MMD -MP -Isrc \
 # running make: PJ64_CC is normally an i686 cross compiler even on an ARM host.
 X86_CFLAGS ?= -mavx2
 X86_TARGET_PATTERNS := i386% i486% i586% i686% x86_64% amd64%
-CC_MACHINE := $(shell $(CC) -dumpmachine)
-PJ64_CC_MACHINE := $(shell $(PJ64_CC) -dumpmachine)
 HOST_ARCH_CFLAGS := $(if $(filter $(X86_TARGET_PATTERNS),$(CC_MACHINE)),$(X86_CFLAGS))
 PJ64_ARCH_CFLAGS := $(if $(filter $(X86_TARGET_PATTERNS),$(PJ64_CC_MACHINE)),$(X86_CFLAGS))
 HOST_CFLAGS = $(CFLAGS) $(HOST_ARCH_CFLAGS)
@@ -114,7 +127,7 @@ endif
 
 # Platform layer: the only core sources tied to an OS. A port swaps this list
 # for its own <name>_<platform>.c files and leaves the other lists untouched.
-ifeq ($(WINDOWS),1)
+ifeq ($(TARGET_WINDOWS),1)
 PLATFORM_SRCS := \
 	src/core/sr_threads_win32.c
 PLUGIN_LIBS := -lopengl32 -lgdi32 -luser32
@@ -199,20 +212,31 @@ SHARED32_OBJS  := $(patsubst src/plugin/%.c,$(BUILD32_DIR)/plugin_%.o,$(PLUGIN_S
 PJ64_OBJS      := $(patsubst src/plugin/pj64/%.c,$(BUILD32_DIR)/pj64_%.o,$(PJ64_SRCS))
 
 PJ64_DLL := $(BUILD32_DIR)/softrdp-pj64.dll
+# A Windows DLL always lands in build/, next to where a Windows host puts it.
+ifeq ($(TARGET_WINDOWS),1)
+M64P_DLL := $(BUILD_DIR)/mupen64plus-video-softrdp$(DLL)
+else
 M64P_DLL := $(OBJ_DIR)/mupen64plus-video-softrdp$(DLL)
+endif
 
 # ---- Top-level targets -----------------------------------------------------
-.PHONY: all pj64 mupen64plus clean
+.PHONY: all pj64 mupen64plus clean print-config
 
-# The Project64 plugin is a 32-bit Windows DLL by definition, so off Windows
-# "all" is the mupen64plus plugin alone.
-ifeq ($(WINDOWS),1)
+# The Project64 plugin is a 32-bit Windows DLL by definition, so unless CC
+# targets Windows "all" is the mupen64plus plugin alone.
+ifeq ($(TARGET_WINDOWS),1)
 all: pj64 mupen64plus
 else
 all: mupen64plus
 endif
 pj64: $(PJ64_DLL)
 mupen64plus: $(M64P_DLL)
+
+print-config:
+	@echo WINDOWS=$(WINDOWS) TARGET_WINDOWS=$(TARGET_WINDOWS)
+	@echo CC=$(CC) CC_MACHINE=$(CC_MACHINE)
+	@echo PJ64_CC=$(PJ64_CC) PJ64_CC_MACHINE=$(PJ64_CC_MACHINE)
+	@echo OBJ_DIR=$(OBJ_DIR) M64P_DLL=$(M64P_DLL) PJ64_DLL=$(PJ64_DLL)
 
 # ---- Directory creation (order-only, never triggers a rebuild) -------------
 # sort dedupes: OBJ_DIR is BUILD_DIR on Windows.
@@ -279,7 +303,8 @@ clean:
 	@if exist $(BUILD32_DIR) $(RM) $(BUILD32_DIR)\*.o $(BUILD32_DIR)\*.d $(BUILD32_DIR)\*.dll
 else
 clean:
-	@rm -f $(OBJ_DIR)/*.o $(OBJ_DIR)/*.d $(OBJ_DIR)/*$(DLL)
+	@rm -f $(OBJ_DIR)/*.o $(OBJ_DIR)/*.d $(OBJ_DIR)/*$(DLL) $(M64P_DLL)
+	@rm -f $(BUILD32_DIR)/*.o $(BUILD32_DIR)/*.d $(BUILD32_DIR)/*.dll
 endif
 
 # ---- Auto-generated header dependencies ------------------------------------
