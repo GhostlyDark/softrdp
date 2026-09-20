@@ -1,14 +1,24 @@
 # SoftRDP
 
-Software renderer for the Nintendo 64 Reality Display Processor.
+A fast and accurate software renderer for the Nintendo 64 Reality Display
+Processor.
 
 ## Overview
 
-SoftRDP renders the RDP pixel pipeline in software with high accuracy. The core
-is written from scratch in portable C17, threaded and optimized for modern CPUs,
-and presents through OpenGL.
+SoftRDP renders the RDP pixel pipeline in software with high accuracy and
+performance. The core is written from scratch in portable C17, is threaded and optimized for modern CPUs, and presents through OpenGL.
 
 It builds as a plugin for Project64 and for Mupen64Plus.
+
+SoftRDP is also integrated into ares [in this branch](https://github.com/PixelMechanic0/ares/tree/softrdp-integration).
+
+## Confirmed accuracy
+
+Accuracy is confirmed by passing all paraLLEl-RDP conformance tests
+against the pixel-accurate reference angrylion-rdp-plus. Where SoftRDP
+departs from that reference, the reference has been proven wrong by a
+hardware test. Fixes from CEN64 RDP were ported over to further improve
+accuracy.
 
 ## 2x internal resolution
 
@@ -26,7 +36,7 @@ threading matter more.
 
 ## Requirements
 
-* Windows or Linux
+* Windows, Linux or macOS
 * OpenGL 3.3 is used for presentation
 * A little-endian CPU architecture
 * AVX2 on x86 and x86-64; non-x86 builds do not require AVX2
@@ -53,32 +63,44 @@ other video plugins and select it in your frontend.
 
 ## Configuration
 
-There are two settings, the same in both plugins.
+There are six settings, the same in both plugins.
 
-`Threaded` spreads the work across all of your CPU cores. It is on by default.
-Set it to 0 to render on a single core.
+`Workers` sets how many threads render. It is 0 by default, which picks a count
+to suit your CPU. Set it to 1 to render on a single core, or to a specific
+number, up to 12, to hold it there.
 
 `Scale` sets the internal resolution. It is 1 by default, which is what the
 console drew. Set it to 2 for twice the resolution on each axis, as described
-above. Anything outside that range is quietly brought back into it.
+above. Anything outside that range is clamped to the supported range of 1–2.
 
-Both settings are read when a game is loaded, so a change takes effect the next
+The remaining four switch off parts of the VI, the chip that turned the
+console's framebuffer into its video signal. `DisableVIDitherFilter`,
+`DisableVIDivotFilter`, `DisableVIGammaDither` and `DisableVIAA` each turn one
+off even when a game asks for it. All four are 0 by default, which leaves the VI
+behaving as the console did. Set one to 1 for a cleaner picture, but doing so makes the output less faithful to the original console.
+
+Every setting is read when a game is loaded, so a change takes effect the next
 time you load one.
 
-**Project64** reads `softrdp.ini` next to the plugin DLL. The file is written
-with its defaults the first time the plugin runs:
+**Project64** reads `softrdp.ini` next to the plugin DLL. Any key missing from
+the file is written back with its default, so the file documents itself the
+first time the plugin runs:
 
 ```ini
 [SoftRDP]
-Threaded=1
+Workers=0
 Scale=1
+DisableVIDitherFilter=0
+DisableVIDivotFilter=0
+DisableVIGammaDither=0
+DisableVIAA=0
 ```
 
 **Mupen64Plus** reads the `[Video-SoftRDP]` section of `mupen64plus.cfg`. Window
 size and fullscreen come from the emulator's own `Video-General` section, as
 with any Mupen64Plus video plugin.
 
-## Technical findings
+## How it works
 
 ### Threading
 
@@ -125,28 +147,6 @@ To make this practical on the CPU, SoftRDP compiles the scale-dependent core
 into separate 1x and 2x variants. Selection occurs when the rendering context is
 created, allowing scale calculations and conditional paths to be removed from
 the performance-critical pixel loops.
-
-### Vectorization
-
-SoftRDP organizes rendering into 16-pixel packets, exposing independent pixel
-operations to SIMD while preserving the exact fixed-point behavior of the RDP.
-
-Its most successful application is the color combiner, where the uniform
-combiner configuration allows programmable inputs to be selected for an entire
-vector. On x86, AVX2 evaluates the complete 9-bit equation for eight pixels at
-once, including both cycles, sign extension, rounding, and clamping.
-
-The compiler also vectorizes several branch-free interpolation, perspective
-division, coordinate generation, and texture arithmetic loops.
-
-Vectorization cannot be applied uniformly because coverage, texture addressing,
-depth testing, alpha rejection, blending, and framebuffer access often diverge
-between pixels or require irregular memory operations. SoftRDP therefore uses a
-hybrid pipeline combining explicit SIMD, compiler vectorization, packet
-processing, and scalar handling where necessary.
-
-Among the CPU RDP implementations examined during development, none applied
-vectorization across the rendering pipeline to this extent.
 
 ## Acknowledgements
 
